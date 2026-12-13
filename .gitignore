@@ -1,0 +1,28 @@
+# Secrets / runtime results
+.env
+data/
+logs/
+*.har
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# cfsolve build output (the ready binary lives in tools/cfsolve/bin/)
+tools/cfsolve/target/
+
+# Extension archive (setup_nonecap_ext.py regenerates it)
+extensions/*.crx
+
+# Old experiments kept locally
+archive/
+
+# macOS
+.DS_Store
+
+# urgen runtime state (URnetwork accounts created by proxy rotation)
+src/urgen/state/
+
+# urgen outbound proxy list written at runtime
+proxies.txt

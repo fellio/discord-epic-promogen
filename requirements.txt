@@ -1,0 +1,4 @@
+# Preferred: Chrome TLS/HTTP2 impersonation (passes Epic's passive CF JSD).
+curl_cffi>=0.7
+# Fallback transport + used by the hcaptcha skill solver scripts.
+requests>=2.31

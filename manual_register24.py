@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""manual_register24.py - unlimited accounts, fully hardcoded settings.
+
+Same flow as manual_register.py (mode 4: browser solve -> HTTP finish), but it
+keeps creating accounts forever (Ctrl+C to stop) and every setting is
+hardcoded below - no .env, no prompts, no CLI flags. PARALLEL accounts run at
+the same time, each in its own browser.
+
+On top of the normal webhook + accounts.jsonl / accounts.txt / promo.txt
+saving, each new promo link is also POSTed to PROMO_WEBHOOK_URL as a plain
+Discord embed (no Components V2) from the background promo-mail waiter.
+
+manual_register.py is NOT modified by this script; it only imports it.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+# ---------------------------------------------------------------------------
+# HARDCODED SETTINGS (no .env)
+# ---------------------------------------------------------------------------
+PROXY = "http://USER:PASSWORD@HOST:PORT"  # <-- SET YOUR PROXY HERE
+# Optional: extra proxy URLs rotated per account. Each proxy token pins a
+# different exit IP, and NoneCap's free quota is per exit IP ("Out of free
+# solves") — rotating fresh tokens restores free solves. Empty = always PROXY.
+PROXY_LIST: list[str] = []
+# NoneCap free tier: 100 credits per exit IP, 10 per solve (~9-10 solves).
+# Once the API-key credits are exhausted, a fresh URnetwork proxy is generated
+# (urgen/ = ur.io acc gen) every PROXY_MAX_USES accounts to get a new IP's
+# free quota. Ignored while PROXY_LIST is non-empty.
+PROXY_MAX_USES = 9
+# ur.io Worker (Cloudflare) - owns the URnetwork account registry, so proxy
+# renewal runs from Cloudflare's addresses instead of the rate-limited Space
+# IP. Each renewed proxy is exit-IP checked before use. Empty = local urgen.
+URGEN_WORKER_URL = ""  # e.g. https://gen-interactions.<account>.workers.dev
+URGEN_WORKER_SECRET = ""
+# Optional NoneCap API key from dashboard.nonecap.com (paid credits; bypasses
+# the per-IP free quota). Empty = anonymous free tier.
+NONECAP_USER_KEY = ""
+# Fallback keys: when the primary key's credits run out (hCaptcha solve times
+# out), the next browser launch is provisioned with the next key here.
+NONECAP_FALLBACK_KEYS: list[str] = []
+MAIL_DOMAIN = "auto"
+CAPTCHA_WAIT = 300
+REGISTER_ONLY = False
+COUNTRY = 'US'
+# Accounts created at the same time (each opens its own browser window).
+PARALLEL = 3
+
+# Normal webhook: Components V2 (Email / Epic account / promo link) - same as
+# manual_register.py.
+WEBHOOK_URL = 'https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN'
+WEBHOOK_TIMEOUT = 900
+WEBHOOK_POLL = 20
+
+# Extra webhook that receives ONLY the promo link (plain embed, no V2).
+# Fill this in with the second webhook URL.
+PROMO_WEBHOOK_URL = "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN"
+
+RESTART_DELAY = 5.0          # seconds between accounts per worker (promo-mail wait runs in the background)
+
+
+def _export_env() -> None:
+    """Feed the hardcoded values to manual_register/gen (they read os.environ)."""
+    os.environ["WEBHOOK_URL"] = WEBHOOK_URL
+    os.environ["WEBHOOK_TIMEOUT"] = str(WEBHOOK_TIMEOUT)
+    os.environ["WEBHOOK_POLL"] = str(WEBHOOK_POLL)
+    os.environ["EPIC_COUNTRY"] = COUNTRY
+    os.environ.pop("EPIC_PROXY", None)   # PROXY is passed explicitly
+    if NONECAP_USER_KEY:
+        os.environ["NONECAP_USER_KEY"] = NONECAP_USER_KEY
+    # else: leave any ambient NONECAP_USER_KEY (Space secret / .env) intact
+    if NONECAP_FALLBACK_KEYS:
+        os.environ["NONECAP_FALLBACK_KEYS"] = ",".join(NONECAP_FALLBACK_KEYS)
+    if URGEN_WORKER_URL and URGEN_WORKER_SECRET:
+        os.environ["URGEN_WORKER_URL"] = URGEN_WORKER_URL
+        os.environ["URGEN_WORKER_SECRET"] = URGEN_WORKER_SECRET
+
+
+def main() -> int:
+    os.chdir(ROOT)   # run_manual writes data/ and logs/ relative to the project
+    _export_env()
+    import manual_register as mr
+    import proxy_pool
+
+    pool = proxy_pool.ProxyPool(PROXY, max_uses=PROXY_MAX_USES)
+    proxy_pool.set_active_pool(pool)
+
+    counter = 0
+    counter_lock = threading.Lock()
+    stop = threading.Event()
+
+    def worker() -> None:
+        nonlocal counter
+        while not stop.is_set():
+            with counter_lock:
+                counter += 1
+                created = counter
+            proxy = (PROXY_LIST[(created - 1) % len(PROXY_LIST)]
+                     if PROXY_LIST else pool.acquire())
+            print(f"\n=== manual_register24: account #{created} "
+                  f"({time.strftime('%H:%M:%S')}) ===", flush=True)
+            _phost = urllib.parse.urlparse(proxy).hostname or ""
+            _phost = _phost.split(".", 1)[-1] if _phost.count(".") >= 2 else _phost
+            _plabel = f"{_phost}:{urllib.parse.urlparse(proxy).port or ''}" if proxy else "(direct)"
+            print(f"proxy: {_plabel} "
+                  f"({'rotated ' + str((created - 1) % len(PROXY_LIST) + 1) + '/' + str(len(PROXY_LIST)) if PROXY_LIST else 'PROXY'})",
+                  flush=True)
+            rc = None
+            try:
+                rc = mr.run_manual(proxy, MAIL_DOMAIN, CAPTCHA_WAIT,
+                                   register_only=REGISTER_ONLY,
+                                   webhook_timeout=WEBHOOK_TIMEOUT,
+                                   promo_wait_async=True,
+                                   promo_webhook_url=PROMO_WEBHOOK_URL)
+                if rc == 2:  # register page never loaded (dead/slow exit IP)
+                    retry_proxy = pool.rotate_now("register page load failed")
+                    if retry_proxy:
+                        print(f"account #{created}: retrying with a fresh proxy",
+                              flush=True)
+                        rc = mr.run_manual(retry_proxy, MAIL_DOMAIN, CAPTCHA_WAIT,
+                                           register_only=REGISTER_ONLY,
+                                           webhook_timeout=WEBHOOK_TIMEOUT,
+                                           promo_wait_async=True,
+                                           promo_webhook_url=PROMO_WEBHOOK_URL)
+            except Exception as exc:  # noqa: BLE001 - keep going
+                print(f"account #{created} failed: {type(exc).__name__}: {exc}",
+                      file=sys.stderr, flush=True)
+            print(f"=== account #{created} done (rc={rc}) ===", flush=True)
+            time.sleep(RESTART_DELAY)
+
+    threads = [threading.Thread(target=worker, name=f"account-{i + 1}", daemon=True)
+               for i in range(max(1, PARALLEL))]
+    for thread in threads:
+        thread.start()
+    try:
+        while not stop.is_set():
+            time.sleep(1)
+    except KeyboardInterrupt:
+        stop.set()
+        print(f"\nStopped after {counter} account(s) started.", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Rotating URnetwork proxies for NoneCap's per-IP free credits.
+
+NoneCap's free tier grants 100 credits per exit IP and a solve costs 10, so
+one IP lasts ~9-10 solves. Once the API-key credits are exhausted
+(capture_captcha signals it), this pool hands out a fresh URnetwork proxy
+every PROXY_MAX_USES accounts, so each new IP starts with a full free quota.
+
+Where fresh proxies come from (first that works wins):
+
+1. the ur.io Cloudflare Worker (``URGEN_WORKER_URL`` + ``URGEN_WORKER_SECRET``)
+   - it owns the URnetwork account registry, so its calls run from
+     Cloudflare's addresses instead of the rate-limited Space IP;
+   - a proxy is only accepted after an exit-IP check through it, and only if
+     that IP has not been used before (a reissued proxy may keep the edge IP);
+   - dead / duplicate proxies are reissued on their account.
+2. local generation via ``urgen/create.py`` (the vendored ur.io acc gen).
+   URnetwork rate-limits account creation from shared datacenter IPs
+   ("Too many accounts have been created recently from your network
+   address"), so this is a last resort.
+
+The pool also rotates on network trouble (429, Cloudflare IP blocks, dead or
+slow proxy exits): code paths report a failure and the next account - or the
+same account, via fresh_proxy() - gets a new exit IP.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+import capture_captcha
+
+DATA = Path("data")
+STATE_FILE = DATA / "proxy_pool.json"
+IP_ECHO_URL = "https://api.ipify.org"
+
+# Error text that means the exit IP / proxy is the problem, not the account.
+_NETWORK_HINTS = (
+    "cloudflare", "challenge", " 429", " 403", " 408", " 502", " 503", " 504",
+    "timeout", "timed out", "timed_out", "net::err", "connection", "connect",
+    "proxy", "eof", "reset", "tls", "ssl", "bootstrap", "getaddrinfo",
+    "unreachable", "navigation",
+)
+
+
+def _urgen_dir() -> Path:
+    override = os.environ.get("URGEN_DIR", "").strip()
+    return Path(override) if override else Path(__file__).resolve().parent / "urgen"
+
+
+def _short(proxy: str) -> str:
+    """host:port without the auth token embedded in the hostname."""
+    parsed = urllib.parse.urlparse(proxy or "")
+    host = parsed.hostname or ""
+    if host.count(".") >= 2:
+        host = host.split(".", 1)[-1]
+    return f"{host}:{parsed.port or ''}" if host else "(direct)"
+
+
+# ---------------------------------------------------------------------------
+# ur.io Worker (Cloudflare) - account registry + proxy reissue
+# ---------------------------------------------------------------------------
+def _worker_cfg() -> tuple[str, str]:
+    return (os.environ.get("URGEN_WORKER_URL", "").strip(),
+            os.environ.get("URGEN_WORKER_SECRET", "").strip())
+
+
+def worker_configured() -> bool:
+    url, secret = _worker_cfg()
+    return bool(url and secret)
+
+
+def _worker_post(path: str, payload: dict | None = None,
+                 timeout: float = 60.0) -> dict:
+    url, secret = _worker_cfg()
+    req = urllib.request.Request(
+        url.rstrip("/") + path,
+        data=json.dumps(payload or {}).encode(),
+        method="POST",
+        headers={"Authorization": f"Bearer {secret}",
+                 "content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    return json.loads(raw) if raw else {}
+
+
+def worker_accounts() -> list[dict]:
+    """Accounts known to the ur.io Worker (each carries its current proxy)."""
+    try:
+        return _worker_post("/accounts").get("accounts") or []
+    except Exception as exc:  # noqa: BLE001 - worker is best-effort
+        print(f"urgen worker /accounts failed: {str(exc)[:160]}", flush=True)
+        return []
+
+
+def worker_reissue(sid: str) -> str:
+    """Ask the Worker to issue a new proxy for one account; returns its URL."""
+    try:
+        data = _worker_post("/reissue", {"sid": sid}, timeout=180.0)
+    except Exception as exc:  # noqa: BLE001
+        print(f"urgen worker /reissue failed: {str(exc)[:160]}", flush=True)
+        return ""
+    if not data.get("ok"):
+        print(f"urgen worker /reissue error: {str(data.get('error'))[:160]}", flush=True)
+        return ""
+    return (((data.get("state") or {}).get("proxy") or {})
+            .get("https_proxy_url") or "")
+
+
+def proxy_exit_ip(proxy: str, timeout: float = 25.0) -> str:
+    """Exit IP seen through `proxy` ('' when the proxy does not work)."""
+    try:
+        import requests
+    except ImportError:  # pragma: no cover - requests is a project dependency
+        return ""
+    try:
+        r = requests.get(IP_ECHO_URL, proxies={"http": proxy, "https": proxy},
+                         timeout=timeout)
+        if r.status_code == 200:
+            return r.text.strip()
+    except Exception:  # noqa: BLE001 - dead / slow exit
+        pass
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Local generation (urgen/create.py subprocess)
+# ---------------------------------------------------------------------------
+def generate_local_proxy(outbound: list[str] | None = None,
+                   timeout: float = 300.0) -> str:
+    """Run urgen/create.py (URnetwork acc gen) and return the HTTPS proxy URL.
+
+    `outbound` proxies are written to urgen/proxies.txt and used for the
+    generator's own HTTP calls (a shared datacenter IP is rate-limited).
+    """
+    urgen = _urgen_dir()
+    proxies_file = urgen / "proxies.txt"
+    try:
+        if outbound:
+            proxies_file.write_text("\n".join(outbound) + "\n", encoding="utf-8")
+        elif proxies_file.exists():
+            proxies_file.unlink()
+    except OSError as exc:
+        print(f"warning: could not write {proxies_file}: {exc}", flush=True)
+    proc = subprocess.run([sys.executable, str(urgen / "create.py")], cwd=str(urgen),
+                          capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"urgen failed ({proc.returncode}): "
+                           f"{(proc.stderr or proc.stdout).strip()[-300:]}")
+    for line in reversed(proc.stdout.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        data = json.loads(line)
+        url = data.get("https") or data.get("http") or ""
+        if url:
+            return url
+    raise RuntimeError(f"urgen produced no proxy URL: {proc.stdout[-300:]}")
+
+
+class ProxyPool:
+    """Per-account proxy source; rotates IP on credit exhaustion or failures."""
+
+    def __init__(self, base_proxy: str, max_uses: int | None = None,
+                 state_file: Path | None = None) -> None:
+        self.base = base_proxy
+        self.max_uses = max(1, max_uses or int(os.environ.get("PROXY_MAX_USES", "9") or 9))
+        self.state_file = state_file if state_file is not None else STATE_FILE
+        self._lock = threading.Lock()
+        self.rotate_pending = False
+        state = self._load()
+        self.current = state.get("current") or base_proxy
+        self.uses = int(state.get("uses") or 0)
+        self.serial = int(state.get("serial") or 0)
+        self.used_ips = [str(x) for x in (state.get("used_ips") or []) if x]
+        self.account_uses = {str(k): int(v) for k, v in
+                             (state.get("account_uses") or {}).items()}
+        # Recently issued proxies, newest first: used as outbound connections
+        # while generating the next one locally.
+        self.known = [p for p in (state.get("known") or []) if p]
+        for p in (self.current, base_proxy):
+            if p and p not in self.known:
+                self.known.append(p)
+        self.known = self.known[:5]
+
+    def _load(self) -> dict:
+        try:
+            return json.loads(self.state_file.read_text())
+        except Exception:  # noqa: BLE001 - missing/corrupt state just starts fresh
+            return {}
+
+    def _save(self) -> None:
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({
+                "current": self.current, "uses": self.uses, "serial": self.serial,
+                "known": self.known, "used_ips": self.used_ips[:50],
+                "account_uses": self.account_uses,
+            }))
+            os.replace(tmp, self.state_file)
+        except Exception:  # noqa: BLE001 - persistence is best-effort
+            pass
+
+    def request_rotation(self, reason: str = "") -> None:
+        """Use a fresh IP for the next acquire (e.g. after 429 / CF block)."""
+        with self._lock:
+            self.rotate_pending = True
+        if reason:
+            print(f"proxy rotation requested ({reason})", flush=True)
+
+    def rotate_now(self, reason: str = "") -> str:
+        """Generate a new proxy immediately; returns it ('' when it failed)."""
+        with self._lock:
+            self.rotate_pending = False
+            self.serial = capture_captcha.nonecap_rotate_serial()
+            return self._rotate_locked(reason)
+
+    # -- rotation backends -------------------------------------------------
+    def _renew_via_worker(self) -> str:
+        if not worker_configured():
+            return ""
+        accounts = worker_accounts()
+        if not accounts:
+            return ""
+        # Least-used accounts first so one proxy is not reissued forever.
+        accounts.sort(key=lambda a: self.account_uses.get(str(a.get("sid")), 0))
+        seen_ips = set(self.used_ips)
+        for acct in accounts[:2]:
+            sid = str(acct.get("sid") or "")
+            if not sid:
+                continue
+            proxy = str((acct.get("proxy") or {}).get("https_proxy_url") or "")
+            for _attempt in range(2):
+                if proxy:
+                    ip = proxy_exit_ip(proxy)
+                    if ip and ip not in seen_ips:
+                        self.account_uses[sid] = self.account_uses.get(sid, 0) + 1
+                        self.used_ips = ([ip] + [x for x in self.used_ips if x != ip])[:50]
+                        print(f"proxy renewed via ur.io worker: {_short(proxy)} "
+                              f"(exit {ip})", flush=True)
+                        return proxy
+                    print(f"proxy {_short(proxy)} unusable "
+                          f"(exit {ip or 'no connection'}"
+                          f"{', already used' if ip in seen_ips else ''}); reissuing",
+                          flush=True)
+                proxy = worker_reissue(sid)
+                if not proxy:
+                    break
+        return ""
+
+    def _generate_local(self) -> str:
+        outbound = [p for p in self.known if p]
+        try:
+            return generate_local_proxy(outbound)
+        except Exception as exc:  # noqa: BLE001 - keep the current proxy
+            if not outbound:
+                print(f"proxy rotation failed: {str(exc)[:200]}", flush=True)
+                return ""
+            # The outbound proxy itself may be the broken part: retry direct.
+            print(f"proxy generation via {len(outbound)} existing proxy(ies) failed: "
+                  f"{str(exc)[:180]}; retrying direct", flush=True)
+            try:
+                return generate_local_proxy([])
+            except Exception as exc2:  # noqa: BLE001
+                print(f"proxy rotation failed: {str(exc2)[:200]}", flush=True)
+                return ""
+
+    def _rotate_locked(self, reason: str) -> str:
+        fresh = self._renew_via_worker() or self._generate_local()
+        if not fresh:
+            return ""
+        print(f"proxy rotated: {_short(fresh)}"
+              f"{(' (' + reason + ')') if reason else ''}", flush=True)
+        self.current = fresh
+        self.uses = 0
+        self.known = [fresh] + [p for p in self.known if p != fresh][:4]
+        self._save()
+        return fresh
+
+    def acquire(self) -> str:
+        """Proxy for the next account (fresh IP after max_uses / on failures)."""
+        with self._lock:
+            serial = capture_captcha.nonecap_rotate_serial()
+            free = capture_captcha.nonecap_free_tier_active()
+            reason = ""
+            if self.rotate_pending:
+                reason = "network/captcha failure"
+                self.rotate_pending = False
+            if free and (self.serial != serial or self.uses >= self.max_uses):
+                reason = reason or "NoneCap free credits used up"
+                self.serial = serial
+            if reason:
+                self._rotate_locked(reason)
+            if free:
+                self.uses += 1
+                self._save()
+            return self.current
+
+
+# ---------------------------------------------------------------------------
+# Process-wide hook so library code (manual_register/gen) can report failures
+# without owning a pool (standalone CLI runs have none).
+# ---------------------------------------------------------------------------
+_ACTIVE_POOL: ProxyPool | None = None
+
+
+def set_active_pool(pool: ProxyPool | None) -> None:
+    global _ACTIVE_POOL
+    _ACTIVE_POOL = pool
+
+
+def is_network_failure(exc: BaseException) -> bool:
+    text = f" {str(exc).lower()}"
+    return any(hint in text for hint in _NETWORK_HINTS)
+
+
+def report_failure(reason: str = "") -> None:
+    if _ACTIVE_POOL is not None:
+        _ACTIVE_POOL.request_rotation(reason)
+
+
+def report_network_failure(exc: BaseException, where: str = "") -> bool:
+    """Request rotation when `exc` looks like an IP/proxy problem."""
+    if _ACTIVE_POOL is None or not is_network_failure(exc):
+        return False
+    _ACTIVE_POOL.request_rotation(f"{where}: {str(exc)[:100]}" if where else str(exc)[:100])
+    return True
+
+
+def fresh_proxy(reason: str = "") -> str:
+    """Rotate now and return the new proxy ('' when there is no pool / it failed)."""
+    if _ACTIVE_POOL is None:
+        return ""
+    return _ACTIVE_POOL.rotate_now(reason)

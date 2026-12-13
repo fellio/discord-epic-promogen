@@ -1,0 +1,140 @@
+{
+  "update_url": "https://clients2.google.com/service/update2/crx",
+  "manifest_version": 3,
+  "name": "hCaptcha Solver by NoneCap",
+  "version": "0.3.109",
+  "description": "hCaptcha solver extension: solves hCaptcha challenges automatically as you browse. Free daily credits, no account needed.",
+  "minimum_chrome_version": "120",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "storage",
+    "tabs",
+    "alarms",
+    "debugger",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_popup": "src/popup/index.html"
+  },
+  "options_page": "src/options/index.html",
+  "background": {
+    "service_worker": "service-worker-loader.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "nc_seed.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "js": [
+        "assets/index.ts-loader-B-j92auh.js"
+      ],
+      "matches": [
+        "<all_urls>"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "js": [
+        "assets/provision.ts-loader-neH0-fFn.js"
+      ],
+      "matches": [
+        "https://nonecap.com/ext/provision*",
+        "https://www.nonecap.com/ext/provision*"
+      ],
+      "run_at": "document_idle"
+    },
+    {
+      "js": [
+        "assets/index.ts-loader-CDu36___.js"
+      ],
+      "matches": [
+        "https://newassets.hcaptcha.com/*"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle"
+    },
+    {
+      "js": [
+        "assets/tl-capture.ts-loader-CznCSoS6.js"
+      ],
+      "matches": [
+        "https://newassets.hcaptcha.com/*"
+      ],
+      "all_frames": true,
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "js": [
+        "assets/tl-relay.ts-loader-DufOQS-K.js"
+      ],
+      "matches": [
+        "https://newassets.hcaptcha.com/*"
+      ],
+      "all_frames": true,
+      "run_at": "document_start"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "resources": [
+        "assets/storage-CH7qmTRd.js",
+        "assets/messages-B5a0aXIP.js",
+        "assets/tween-DHXOj6Lr.js",
+        "assets/fail-reason-D9bugupS.js",
+        "assets/widgets-C5cbut4J.js",
+        "assets/settings-CYhEgPfU.js",
+        "assets/index.ts-CnMsZIoU.js"
+      ],
+      "use_dynamic_url": false
+    },
+    {
+      "matches": [
+        "https://nonecap.com/*",
+        "https://www.nonecap.com/*"
+      ],
+      "resources": [
+        "assets/provision-DTXgfUGO.js",
+        "assets/settings-CYhEgPfU.js",
+        "assets/provision.ts-f2hjxtr1.js"
+      ],
+      "use_dynamic_url": false
+    },
+    {
+      "matches": [
+        "https://newassets.hcaptcha.com/*"
+      ],
+      "resources": [
+        "assets/storage-CH7qmTRd.js",
+        "assets/drag-snap-CMZubylI.js",
+        "assets/messages-B5a0aXIP.js",
+        "assets/tween-DHXOj6Lr.js",
+        "assets/hsw-read-BeytjeVK.js",
+        "assets/settings-CYhEgPfU.js",
+        "assets/index.ts-D6FCaNP3.js",
+        "assets/tl-capture.ts-bo6TO4ux.js",
+        "assets/getcaptcha-body-DzQMOr_s.js",
+        "assets/tl-relay.ts-CvPGCCdu.js"
+      ],
+      "use_dynamic_url": false
+    }
+  ]
+}

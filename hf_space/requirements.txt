@@ -1,0 +1,9 @@
+# Project runtime (from the repo's requirements.txt)
+curl_cffi>=0.7
+requests>=2.31
+
+# data/ backup to a HF dataset (worker.py); already present in Spaces
+huggingface_hub
+
+# gradio and spaces are provided by the Space SDK / ZeroGPU runtime.
+# browser is vendored in the Space repo (BP_BROWSER_DIR); no pip package.
