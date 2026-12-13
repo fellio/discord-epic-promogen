@@ -120,49 +120,51 @@ class ProxyPoolTest(unittest.TestCase):
         os.environ["URGEN_WORKER_URL"] = "https://worker.example"
         os.environ["URGEN_WORKER_SECRET"] = "secret"
         saved = (proxy_pool.worker_accounts, proxy_pool.proxy_exit_ip,
-                 proxy_pool.worker_reissue)
+                 proxy_pool.worker_create)
+        created: list[int] = []
         try:
             proxy_pool.worker_accounts = lambda: [
                 {"sid": "s1", "proxy": {"https_proxy_url": "https://p1.example:1"}}]
             proxy_pool.proxy_exit_ip = lambda proxy, timeout=25: "1.2.3.4"
-            proxy_pool.worker_reissue = lambda sid: ""
+            proxy_pool.worker_create = lambda timeout=900: created.append(1) or ""
             pool = self._pool()
             pool.request_rotation("test")
             fresh = pool.acquire()
         finally:
             (proxy_pool.worker_accounts, proxy_pool.proxy_exit_ip,
-             proxy_pool.worker_reissue) = saved
+             proxy_pool.worker_create) = saved
             del os.environ["URGEN_WORKER_URL"]
             del os.environ["URGEN_WORKER_SECRET"]
         self.assertEqual(fresh, "https://p1.example:1")
         self.assertEqual(pool.used_ips[0], "1.2.3.4")
-        self.assertEqual(self.calls, [])   # never fell back to local generation
+        self.assertEqual(created, [])     # known proxy worked: nothing created
+        self.assertEqual(self.calls, [])  # never fell back to local generation
 
-    def test_worker_reissues_already_used_ip(self):
+    def test_worker_creates_new_account_when_none_usable(self):
         capture_captcha._NONECAP_EXHAUSTED = True
         os.environ["URGEN_WORKER_URL"] = "https://worker.example"
         os.environ["URGEN_WORKER_SECRET"] = "secret"
         saved = (proxy_pool.worker_accounts, proxy_pool.proxy_exit_ip,
-                 proxy_pool.worker_reissue)
+                 proxy_pool.worker_create)
         ips = iter(["9.9.9.9", "8.8.8.8"])
-        reissued: list[str] = []
+        created: list[int] = []
         try:
             proxy_pool.worker_accounts = lambda: [
                 {"sid": "s1", "proxy": {"https_proxy_url": "https://p1.example:1"}}]
             proxy_pool.proxy_exit_ip = lambda proxy, timeout=25: next(ips)
-            proxy_pool.worker_reissue = lambda sid: (
-                reissued.append(sid) or "https://p2.example:2")
+            proxy_pool.worker_create = (
+                lambda timeout=900: created.append(1) or "https://p2.example:2")
             pool = self._pool()
             pool.used_ips = ["9.9.9.9"]
             pool.request_rotation("test")
             fresh = pool.acquire()
         finally:
             (proxy_pool.worker_accounts, proxy_pool.proxy_exit_ip,
-             proxy_pool.worker_reissue) = saved
+             proxy_pool.worker_create) = saved
             del os.environ["URGEN_WORKER_URL"]
             del os.environ["URGEN_WORKER_SECRET"]
         self.assertEqual(fresh, "https://p2.example:2")
-        self.assertEqual(reissued, ["s1"])
+        self.assertEqual(created, [1])
 
     def test_rotate_now_returns_fresh_proxy(self):
         pool = self._pool()

@@ -90,7 +90,7 @@ dataset when it stops. Promo links are also delivered via webhook.
 | `PARALLEL` | `3` | Accounts created at the same time (each worker opens its own browser) |
 | `PROXY_MAX_USES` | `9` | Accounts per exit IP (NoneCap free tier: 100 credits per IP, 10 per solve) |
 | `NONECAP_FALLBACK_KEYS` | `[]` | Keys tried in order when the primary key runs out of credits |
-| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | `""` | ur.io Worker used to renew proxies from Cloudflare's addresses |
+| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | `""` | ur.io Worker used to create proxies from Cloudflare's addresses |
 
 - While API-key credits remain, the configured proxy is used.
 - When the keys are exhausted, the free tier takes over and a new IP is obtained every

@@ -123,7 +123,7 @@ python3 src/capture_captcha.py
 | `EPIC_WORKERS` | `main.py` の並列数 |
 | `CF_CLEARANCE` / `CFSOLVE_*` | Cloudflare チャレンジ対策 |
 | `EPIC_COUNTRY` | ストアの国（既定 JP） |
-| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | ur.io Worker（proxy再発行。未設定ならローカル生成） |
+| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | ur.io Worker（proxy生成。未設定ならローカル生成） |
 
 `manual_register24.py` は `.env` を読まず、ファイル内のハードコード設定を使います。
 

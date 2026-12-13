@@ -87,7 +87,7 @@ private dataset にバックアップします。promoリンクは webhook で�
 | `PARALLEL` | `3` | 同時に作るアカウント数（各ワーカーがブラウザを1つ起動） |
 | `PROXY_MAX_USES` | `9` | 同じ出口IPで何アカウントまで使うか（NoneCap無料枠はIPごとに100 credits / 1 solve = 10） |
 | `NONECAP_FALLBACK_KEYS` | `[]` | プライマリキーのクレジット切れ時に順に使うキー |
-| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | `""` | ur.io Worker（Cloudflare経由でproxy再発行） |
+| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | `""` | ur.io Worker（Cloudflare経由でproxy生成） |
 
 - APIキーのクレジットがある間は指定proxyを使い続けます。
 - キーが尽きたら無料枠モードになり、`PROXY_MAX_USES` ごとに新IPを取得します

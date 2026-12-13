@@ -12,8 +12,10 @@ Where fresh proxies come from (first that works wins):
    - it owns the URnetwork account registry, so its calls run from
      Cloudflare's addresses instead of the rate-limited Space IP;
    - a proxy is only accepted after an exit-IP check through it, and only if
-     that IP has not been used before (a reissued proxy may keep the edge IP);
-   - dead / duplicate proxies are reissued on their account.
+     that IP has not been used before (a proxy may keep the edge IP);
+   - when no known proxy is usable it creates ONE new account via /create.
+     It never calls /reissue: that rotates the proxy of an existing account
+     and could break whatever already uses it.
 2. local generation via ``urgen/create.py`` (the vendored ur.io acc gen).
    URnetwork rate-limits account creation from shared datacenter IPs
    ("Too many accounts have been created recently from your network
@@ -30,6 +32,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -99,18 +102,36 @@ def worker_accounts() -> list[dict]:
         return []
 
 
-def worker_reissue(sid: str) -> str:
-    """Ask the Worker to issue a new proxy for one account; returns its URL."""
+def worker_create(timeout: float = 900.0) -> str:
+    """Ask the Worker to create a new account; returns its proxy URL.
+
+    /create is asynchronous: the Worker runs the job in a Durable Object
+    (waiting for the verification mail) and posts a Discord card when done.
+    We never call /reissue - it rotates (and can break) proxies of existing
+    accounts - and just poll /accounts for the new registration instead.
+    """
+    before = {str(a.get("sid")) for a in worker_accounts()}
     try:
-        data = _worker_post("/reissue", {"sid": sid}, timeout=180.0)
-    except Exception as exc:  # noqa: BLE001
-        print(f"urgen worker /reissue failed: {str(exc)[:160]}", flush=True)
+        _worker_post("/create", {}, timeout=60.0)
+    except Exception as exc:  # noqa: BLE001 - worker is best-effort
+        print(f"urgen worker /create failed: {str(exc)[:160]}", flush=True)
         return ""
-    if not data.get("ok"):
-        print(f"urgen worker /reissue error: {str(data.get('error'))[:160]}", flush=True)
-        return ""
-    return (((data.get("state") or {}).get("proxy") or {})
-            .get("https_proxy_url") or "")
+    print("urgen worker: account creation started; waiting for its proxy...",
+          flush=True)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(15)
+        for acct in worker_accounts():
+            sid = str(acct.get("sid") or "")
+            if not sid or sid in before:
+                continue
+            proxy = str((acct.get("proxy") or {}).get("https_proxy_url") or "")
+            if proxy:
+                print(f"urgen worker: new account {acct.get('network_name') or sid} ready",
+                      flush=True)
+                return proxy
+    print(f"urgen worker /create: no new proxy after {timeout:.0f}s", flush=True)
+    return ""
 
 
 def proxy_exit_ip(proxy: str, timeout: float = 25.0) -> str:
@@ -223,37 +244,38 @@ class ProxyPool:
             return self._rotate_locked(reason)
 
     # -- rotation backends -------------------------------------------------
+    def _accept_worker_proxy(self, proxy: str) -> str:
+        """Return `proxy` when it works and its exit IP has not been used yet."""
+        ip = proxy_exit_ip(proxy, timeout=12)
+        if ip and ip not in self.used_ips:
+            self.used_ips = ([ip] + [x for x in self.used_ips if x != ip])[:50]
+            print(f"proxy renewed via ur.io worker: {_short(proxy)} (exit {ip})",
+                  flush=True)
+            return proxy
+        print(f"proxy {_short(proxy)} unusable "
+              f"(exit {ip or 'no connection'}"
+              f"{', already used' if ip in self.used_ips else ''})", flush=True)
+        return ""
+
     def _renew_via_worker(self) -> str:
         if not worker_configured():
             return ""
+        # 1) Try proxies the Worker already knows - no side effects at all.
         accounts = worker_accounts()
-        if not accounts:
-            return ""
-        # Least-used accounts first so one proxy is not reissued forever.
         accounts.sort(key=lambda a: self.account_uses.get(str(a.get("sid")), 0))
-        seen_ips = set(self.used_ips)
         for acct in accounts[:2]:
             sid = str(acct.get("sid") or "")
-            if not sid:
-                continue
             proxy = str((acct.get("proxy") or {}).get("https_proxy_url") or "")
-            for _attempt in range(2):
-                if proxy:
-                    ip = proxy_exit_ip(proxy)
-                    if ip and ip not in seen_ips:
-                        self.account_uses[sid] = self.account_uses.get(sid, 0) + 1
-                        self.used_ips = ([ip] + [x for x in self.used_ips if x != ip])[:50]
-                        print(f"proxy renewed via ur.io worker: {_short(proxy)} "
-                              f"(exit {ip})", flush=True)
-                        return proxy
-                    print(f"proxy {_short(proxy)} unusable "
-                          f"(exit {ip or 'no connection'}"
-                          f"{', already used' if ip in seen_ips else ''}); reissuing",
-                          flush=True)
-                proxy = worker_reissue(sid)
-                if not proxy:
-                    break
-        return ""
+            if not sid or not proxy:
+                continue
+            ok = self._accept_worker_proxy(proxy)
+            if ok:
+                self.account_uses[sid] = self.account_uses.get(sid, 0) + 1
+                return ok
+        # 2) Nothing usable: create one new account. Never /reissue - that
+        #    rotates (and can break) the proxies of existing accounts.
+        proxy = worker_create()
+        return self._accept_worker_proxy(proxy) if proxy else ""
 
     def _generate_local(self) -> str:
         outbound = [p for p in self.known if p]
