@@ -112,7 +112,7 @@ def components(st, kind="create", interactive=True):
             {"type": 2, "style": 2, "label": "Reissue", "custom_id": "reissue"}
         )
     buttons += [
-        {"type": 2, "style": 5, "label": "プロキシ設定", "url": "https://ur.io/app/proxies"},
+        {"type": 2, "style": 5, "label": "Proxy settings", "url": "https://ur.io/app/proxies"},
         {"type": 2, "style": 5, "label": "URnetwork", "url": "https://ur.io/"},
     ]
 
@@ -128,7 +128,7 @@ def components(st, kind="create", interactive=True):
                     "components": [
                         {
                             "type": 10,
-                            "content": "**作成に使ったメール**\n`%s`"
+                            "content": "**Mail used for creation**\n`%s`"
                             % (st.get("user_auth") or "-"),
                         }
                     ],

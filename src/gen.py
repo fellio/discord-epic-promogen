@@ -2386,7 +2386,7 @@ def run_accounts(cfg: Config, *, count: int = 1, workers: int = 1, delay: float 
 
 
 # --------------------------------------------------------------------------
-# Interactive mode (対話形式) — the default when gen.py runs without flags
+# Interactive mode - the default when gen.py runs without flags
 # --------------------------------------------------------------------------
 
 def ask_str(question: str, default: str = "") -> str:
@@ -2423,7 +2423,7 @@ def ask_yn(question: str, default: bool) -> bool:
 
 
 def interactive_main() -> int:
-    """対話形式: read defaults from .env, ask the few run choices, then generate."""
+    """Interactive: read defaults from .env, ask the few run choices, then generate."""
     load_dotenv()
     print("Epic Nitro promo account generator — interactive mode")
     print("Defaults come from .env; press Enter to accept what's shown.\n")

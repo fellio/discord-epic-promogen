@@ -1,5 +1,7 @@
 # Epic Games × Discord Nitro Promo Tool
 
+[English](README.md) | [日本語](README_ja.md)
+
 A Python tool that automates the whole Epic Games Discord Nitro promo (one free month) flow: account registration, email verification, store purchase, and promo-link delivery.
 
 ```

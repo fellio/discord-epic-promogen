@@ -1,6 +1,9 @@
-# Epic Games × Discord Nitro プロモ取得ツール（日本語版）
+# Epic Games × Discord Nitro プロモ取得ツール
 
-Epic Games の Discord Nitro プロモ（1ヶ月分無料）を、アカウント作成から promo リンクの受け取りまで自動で処理する Python ツールです。英語版は [README.md](README.md) です。
+[English](README.md) | [日本語](README_ja.md)
+
+Epic Games の Discord Nitro プロモ（1ヶ月分無料）を、アカウント作成から promo リンクの受け取りまで自動で処理する Python ツールです。
+
 
 ```
 登録（実ブラウザ + hCaptcha自動解決）

@@ -1,8 +1,10 @@
-# HF Space セットアップ（Gradio SDK + ZeroGPU）
+# HF Space setup (Gradio SDK + ZeroGPU)
 
-`manual_register24.py` を Space 内で常駐実行するための一式です。
+[English](README_SPACE.md) | [日本語](README_SPACE_ja.md)
 
-## 1. Space リポジトリのレイアウト
+Everything needed to run `manual_register24.py` continuously inside a Space.
+
+## 1. Space repository layout
 
 ```
 app.py                 # Space entry (Gradio UI + worker control)
@@ -10,80 +12,91 @@ worker.py              # env bootstrap -> manual_register24.py
 README.md              # Space metadata (sdk: gradio)
 requirements.txt       # pip deps
 packages.txt           # apt deps (xvfb)
-manual_register24.py   # 本体（ハードコード設定）
-manual_register.py     # ↓ プロジェクトからコピー
+manual_register24.py   # runner (hardcoded settings)
+manual_register.py     # ↓ copied from the project
 capture_captcha.py
 gen.py
 log.py
+proxy_pool.py
+urgen/
 extensions/nonecap/
 tools/cfsolve/profiles/
-browser/               # browser パッケージ
+browser/               # browser package
 ```
 
-コピー例（プロジェクトルートで）:
+Copy example (from the project root):
 
 ```bash
 cd /path/to/discord-epic-promogen
-cp manual_register24.py manual_register.py capture_captcha.py gen.py log.py hf_space/
+cp manual_register24.py manual_register.py capture_captcha.py gen.py log.py proxy_pool.py hf_space/
+cp -r urgen hf_space/urgen
 cp -r extensions hf_space/
 mkdir -p hf_space/tools/cfsolve && cp -r tools/cfsolve/profiles hf_space/tools/cfsolve/
 cp -r browser hf_space/browser
 cd hf_space && git init && git lfs install
 ```
 
-## 2. Space の作成
+## 2. Create the Space
 
 1. https://huggingface.co/new-space → **SDK: Gradio** → **Hardware: ZeroGPU** → **Private**
-2. `app_file: app.py`（README.md の front matter に設定済み）
-3. 上記レイアウトを push
+2. `app_file: app.py` (already set in the README.md front matter)
+3. Push the layout above
 
-## 3. Space の Variables / Secrets
+## 3. Space Variables / Secrets
 
-| 名前 | 種別 | 用途 |
+| Name | Kind | Purpose |
 |---|---|---|
 | `BP_BROWSER_DIR` | Variable | `/home/user/app/browser` |
-| `EPIC_NONECAP_BROWSER` | Variable | Chrome for Testing のパス（拡張をロードできるビルド） |
+| `EPIC_NONECAP_BROWSER` | Variable | Path to Chrome for Testing (a build that can load extensions) |
 | `EPIC_NONECAP_EXT` | Variable | `/home/user/app/extensions/nonecap` |
-| `CFSOLVE_BIN` / `CFSOLVE_PROFILE` | Variable | Linux 用 cfsolve（任意） |
-| `PROMO_WEBHOOK_URL` | Secret | promoリンク専用webhook（worker が 24 に注入） |
-| `HF_BACKUP_REPO` | Variable | `data/` バックアップ先 dataset（例 `you/promo-data`） |
-| `NONECAP_USER_KEY` | Secret | NoneCap APIキー（任意。未設定時はIP単位の無料枠） |
-| `HF_TOKEN` | Secret | 上記 dataset への書き込みトークン |
-| `WORKER_AUTOSTART` | Variable | `0` で起動時にワーカーを止めたまま |
+| `CFSOLVE_BIN` / `CFSOLVE_PROFILE` | Variable | cfsolve for Linux (optional) |
+| `PROMO_WEBHOOK_URL` | Secret | Promo-link-only webhook (injected into 24 by the worker) |
+| `HF_BACKUP_REPO` | Variable | Dataset to back `data/` up to (e.g. `you/promo-data`) |
+| `NONECAP_USER_KEY` | Secret | NoneCap API key (optional; otherwise the per-IP free tier) |
+| `HF_TOKEN` | Secret | Write token for the dataset above |
+| `WORKER_AUTOSTART` | Variable | `0` keeps the worker stopped at boot |
 
 ## 4. Chrome / Xvfb
 
-- `packages.txt` は **パッケージ名のみ**（コメント不可）。Space のビルドは
-  `xargs apt-get install` で全トークンをパッケージ名として渡すため、`#` 行を書くと
-  ビルドが失敗します。現在は `xvfb` / `chromium` / `fonts-liberation`。
-- `chromium`（Debian bookworm）は無印のChromiumなので `--load-extension` を尊重し、
-  NoneCap拡張がロードできます（Chrome 137+ の制限はブランド版Chromeのみ）。
-  `worker.py` が `chromium` を検出して `EPIC_NONECAP_BROWSER` に設定します。
-- Chrome for Testing を使う場合は `EPIC_NONECAP_BROWSER` で明示指定。
-- Space コンテナが root の場合は `--no-sandbox` 相当の対応が必要になることがあります
-- NoneCap拡張が無いと hCaptcha は手動解決待ちになります
+- `packages.txt` must contain **package names only** (no comments): the Space build
+  passes every token to `xargs apt-get install`, so a `#` line breaks the build.
+  Currently `xvfb` / `chromium` / `fonts-liberation`.
+- `chromium` (Debian bookworm) is unbranded Chromium, so it honours
+  `--load-extension` and can load the NoneCap extension (the Chrome 137+
+  restriction only applies to branded Chrome). `worker.py` detects `chromium`
+  and sets `EPIC_NONECAP_BROWSER`.
+- To use Chrome for Testing instead, set `EPIC_NONECAP_BROWSER` explicitly.
+- If the Space container runs as root, `--no-sandbox` handling may be needed.
+- Without the NoneCap extension, hCaptcha waits for a manual solve.
 
-## 5. データの永続化
+## 5. Data persistence
 
-Space のディスクは再起動で消えます。`HF_BACKUP_REPO` と `HF_TOKEN` を設定すると、
-ワーカー終了時に `data/`（accounts.jsonl / accounts.txt / promo.txt）を
-private dataset にバックアップします。promoリンクは webhook でも送信済みです。
+Space disks are wiped on restart. With `HF_BACKUP_REPO` and `HF_TOKEN` set, the
+worker backs up `data/` (accounts.jsonl / accounts.txt / promo.txt) to a private
+dataset when it stops. Promo links are also delivered via webhook.
 
-## 6. 常時起動について
+## 6. Always-on notes
 
-- ZeroGPU は GPU を使う関数だけに枠を割り当てるので、CPU 常駐ループは GPU を消費しません。
-- Space は一定時間でスリープします（Settings → Sleep time）。完全な常時稼働は保証されません。
-- 再起動後は `WORKER_AUTOSTART` に従って自動でワーカーが起動します。
+- ZeroGPU only allocates a GPU to functions that use it, so a CPU-resident loop
+  does not consume GPU quota.
+- Spaces sleep after a while (Settings → Sleep time); fully always-on is not
+  guaranteed.
+- After a restart the worker starts automatically according to `WORKER_AUTOSTART`.
 
-## 7. 並列数とproxyローテーション（manual_register24.py）
+## 7. Parallelism and proxy rotation (`manual_register24.py`)
 
-| 設定 | 既定 | 用途 |
+| Setting | Default | Purpose |
 |---|---|---|
-| `PARALLEL` | `3` | 同時に作るアカウント数（各ワーカーがブラウザを1つ起動） |
-| `PROXY_MAX_USES` | `9` | 同じ出口IPで何アカウントまで使うか（NoneCap無料枠はIPごとに100 credits / 1 solve = 10） |
-| `NONECAP_FALLBACK_KEYS` | `[]` | プライマリキーのクレジット切れ時に順に使うキー |
+| `PARALLEL` | `3` | Accounts created at the same time (each worker opens its own browser) |
+| `PROXY_MAX_USES` | `9` | Accounts per exit IP (NoneCap free tier: 100 credits per IP, 10 per solve) |
+| `NONECAP_FALLBACK_KEYS` | `[]` | Keys tried in order when the primary key runs out of credits |
+| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | `""` | ur.io Worker used to renew proxies from Cloudflare's addresses |
 
-- APIキーのクレジットがある間は指定proxyを使い続けます。
-- キーが尽きたら無料枠モードになり、`PROXY_MAX_USES` ごとに `urgen/`（URnetwork proxy発行）で新IPを取得します。
-- 429 / CloudflareのIPブロック / proxyの読み込み失敗時も新IPへ切り替わります。bootstrap失敗は同一アカウント内で1回だけ新proxyで再試行します。
-- 現在のproxyと使用回数は `data/proxy_pool.json` に保存されます（Spaceの再起動でリセット）。
+- While API-key credits remain, the configured proxy is used.
+- When the keys are exhausted, the free tier takes over and a new IP is obtained every
+  `PROXY_MAX_USES` accounts: via the ur.io Worker if configured, else `urgen/`
+  (URnetwork proxy generation).
+- 429 / Cloudflare IP blocks / proxy load failures also trigger a new IP. A failed
+  bootstrap is retried once inside the same account with a fresh proxy.
+- The current proxy and use counts live in `data/proxy_pool.json` (reset when the
+  Space restarts).
