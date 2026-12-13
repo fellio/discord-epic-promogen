@@ -112,6 +112,16 @@ python3 src/capture_captcha.py
 - `/health` が無くても動作します（メールドメインの自動選択だけがランダムになります）
 - パスや認証方式が異なるサービスは、上記契約に変換する小さなプロキシ（shim）を挟んでください
 
+## proxy再発行用 Worker（任意）
+
+`proxy_worker/` は、IPごとの無料枠を使い切ったときに URnetwork アカウントを作成して proxy を発行する小さな Cloudflare Worker です。Cloudflare Workers は JavaScript で動くため中身は JS ですが、Python 側からは HTTP で呼ぶだけなので読者が JS を書く必要はありません。
+
+1. `cd proxy_worker && wrangler kv namespace create promo-proxy-api-STATE && wrangler deploy`
+2. `wrangler secret put REGISTER_SECRET`
+3. 発行された URL と secret を `manual_register24.py` の `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` に入れる
+
+Worker をデプロイしなくても `urgen/` によるローカル生成は動きますが、共有のデータセンターIPでは URnetwork にアカウント作成をレート制限されることがあるため、Worker 経由の方が安定します。
+
 ## 設定（`.env` の主な項目）
 
 | 変数 | 用途 |

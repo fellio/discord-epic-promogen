@@ -111,6 +111,16 @@ Mail is received through the HTTP API configured by `TEMPMAIL_BASE`. Any service
 - `/health` is optional (without it only the automatic mail-domain choice becomes random)
 - If a service uses different paths or auth, put a small shim in front that speaks the contract above
 
+## Proxy renewal Worker (optional)
+
+`proxy_worker/` is a small Cloudflare Worker that creates URnetwork accounts and issues proxies when the per-IP free quota is used up. It is written in JavaScript because Cloudflare Workers run JS - you only talk to it from Python over HTTP.
+
+1. `cd proxy_worker && wrangler kv namespace create promo-proxy-api-STATE && wrangler deploy`
+2. `wrangler secret put REGISTER_SECRET`
+3. Put its URL and secret into `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` in `manual_register24.py`
+
+Without it, `proxy_pool.py` still rotates proxies locally via `urgen/`, but URnetwork rate-limits account creation from shared datacenter IPs, so the Worker path is more reliable.
+
 ## Configuration (main `.env` keys)
 
 | Variable | Purpose |
