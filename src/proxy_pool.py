@@ -13,9 +13,10 @@ Where fresh proxies come from (first that works wins):
      Cloudflare's addresses instead of the rate-limited Space IP;
    - a proxy is only accepted after an exit-IP check through it, and only if
      that IP has not been used before (a proxy may keep the edge IP);
-   - when no known proxy is usable it creates ONE new account via /create.
-     It never calls /reissue: that rotates the proxy of an existing account
-     and could break whatever already uses it.
+   - when no known proxy is usable it reissues that account's proxy or creates
+     ONE new account via /create. This Worker is a dedicated instance that
+     only manages accounts it created itself, so production proxies are never
+     touched.
 2. local generation via ``urgen/create.py`` (the vendored ur.io acc gen).
    URnetwork rate-limits account creation from shared datacenter IPs
    ("Too many accounts have been created recently from your network
@@ -100,6 +101,24 @@ def worker_accounts() -> list[dict]:
     except Exception as exc:  # noqa: BLE001 - worker is best-effort
         print(f"urgen worker /accounts failed: {str(exc)[:160]}", flush=True)
         return []
+
+
+def worker_reissue(sid: str) -> str:
+    """Ask the Worker to issue a new proxy for one of ITS accounts.
+
+    Safe on the dedicated promo-proxy-api Worker: it only owns the accounts it
+    created itself, so nothing in the production ur.io registry is rotated.
+    """
+    try:
+        data = _worker_post("/reissue", {"sid": sid}, timeout=180.0)
+    except Exception as exc:  # noqa: BLE001 - worker is best-effort
+        print(f"urgen worker /reissue failed: {str(exc)[:160]}", flush=True)
+        return ""
+    if not data.get("ok"):
+        print(f"urgen worker /reissue error: {str(data.get('error'))[:160]}", flush=True)
+        return ""
+    return (((data.get("state") or {}).get("proxy") or {})
+            .get("https_proxy_url") or "")
 
 
 def worker_create(timeout: float = 900.0) -> str:
@@ -260,20 +279,23 @@ class ProxyPool:
     def _renew_via_worker(self) -> str:
         if not worker_configured():
             return ""
-        # 1) Try proxies the Worker already knows - no side effects at all.
+        # 1) Try proxies the Worker already knows, least-used account first.
         accounts = worker_accounts()
         accounts.sort(key=lambda a: self.account_uses.get(str(a.get("sid")), 0))
         for acct in accounts[:2]:
             sid = str(acct.get("sid") or "")
-            proxy = str((acct.get("proxy") or {}).get("https_proxy_url") or "")
-            if not sid or not proxy:
+            if not sid:
                 continue
-            ok = self._accept_worker_proxy(proxy)
+            proxy = str((acct.get("proxy") or {}).get("https_proxy_url") or "")
+            ok = self._accept_worker_proxy(proxy) if proxy else ""
+            if not ok:
+                # Safe here: this Worker only manages accounts it created.
+                proxy = worker_reissue(sid)
+                ok = self._accept_worker_proxy(proxy) if proxy else ""
             if ok:
                 self.account_uses[sid] = self.account_uses.get(sid, 0) + 1
                 return ok
-        # 2) Nothing usable: create one new account. Never /reissue - that
-        #    rotates (and can break) the proxies of existing accounts.
+        # 2) Nothing usable: create one new account and wait for its proxy.
         proxy = worker_create()
         return self._accept_worker_proxy(proxy) if proxy else ""
 

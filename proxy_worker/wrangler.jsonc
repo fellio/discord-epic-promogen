@@ -1,0 +1,45 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "promo-proxy-api",
+  "main": "index.js",
+  "compatibility_date": "2026-05-01",
+  "workers_dev": true,
+
+  // Proxy/account registry for promo-nitro's proxy pool. No Discord, no
+  // webhook: it only creates URnetwork accounts and rotates their proxies.
+  "vars": {
+    "MAIL_BASE": "https://temp-mail.example.workers.dev",
+    "TZ": "Asia/Tokyo",
+    "COUNTRY": "us",
+    "VERIFY_TIMEOUT": "180"
+  },
+
+  // account registry (acct:<sid>, acct:index)
+  "kv_namespaces": [
+    {
+      "binding": "STATE",
+      "id": "YOUR_KV_NAMESPACE_ID"
+    }
+  ],
+
+  // account creation waits for the verification mail -> Durable Object alarm
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "JOBS",
+        "class_name": "JobRunner"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["JobRunner"]
+    }
+  ],
+
+  // Secret: REGISTER_SECRET (Bearer token for /accounts, /create, /reissue)
+  "observability": {
+    "enabled": true
+  }
+}

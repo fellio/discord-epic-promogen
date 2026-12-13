@@ -123,7 +123,7 @@ python3 src/capture_captcha.py
 | `EPIC_WORKERS` | `main.py` の並列数 |
 | `CF_CLEARANCE` / `CFSOLVE_*` | Cloudflare チャレンジ対策 |
 | `EPIC_COUNTRY` | ストアの国（既定 JP） |
-| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | ur.io Worker（proxy生成。未設定ならローカル生成） |
+| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | proxy生成用 Cloudflare Worker（`proxy_worker/` を自分でデプロイ） |
 
 `manual_register24.py` は `.env` を読まず、ファイル内のハードコード設定を使います。
 
@@ -163,6 +163,7 @@ extensions/nonecap/         hCaptcha自動解決拡張
 tools/cfsolve/              Cloudflare solver
 scripts/setup_nonecap_ext.py  NoneCap拡張の再取得
 tests/                      単体テスト
+proxy_worker/               proxy生成用 Cloudflare Worker（任意）
 hf_space/                   Hugging Face Spaces 用一式
 data/  logs/                実行時に自動作成
 ```

@@ -122,7 +122,7 @@ Mail is received through the HTTP API configured by `TEMPMAIL_BASE`. Any service
 | `EPIC_WORKERS` | Parallelism for `main.py` |
 | `CF_CLEARANCE` / `CFSOLVE_*` | Cloudflare challenge handling |
 | `EPIC_COUNTRY` | Store country (default JP) |
-| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | ur.io Worker for proxy generation (optional; local generation otherwise) |
+| `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | Cloudflare Worker for proxy generation (deploy `proxy_worker/` yourself) |
 
 `manual_register24.py` does not read `.env`; it uses the hardcoded settings in the file.
 
@@ -162,6 +162,7 @@ extensions/nonecap/         hCaptcha solver extension
 tools/cfsolve/              Cloudflare solver
 scripts/setup_nonecap_ext.py  re-download the NoneCap extension
 tests/                      unit tests
+proxy_worker/               Cloudflare Worker for proxy generation (optional)
 hf_space/                   Hugging Face Spaces bundle
 data/  logs/                created at runtime
 ```

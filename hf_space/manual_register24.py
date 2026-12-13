@@ -39,7 +39,7 @@ PROXY_MAX_USES = 9
 # ur.io Worker (Cloudflare) - owns the URnetwork account registry, so proxy
 # renewal runs from Cloudflare's addresses instead of the rate-limited Space
 # IP. Each renewed proxy is exit-IP checked before use. Empty = local urgen.
-URGEN_WORKER_URL = ""  # e.g. https://gen-interactions.<account>.workers.dev
+URGEN_WORKER_URL = ""  # e.g. https://promo-proxy-api.<account>.workers.dev
 URGEN_WORKER_SECRET = ""
 # Optional NoneCap API key from dashboard.nonecap.com (paid credits; bypasses
 # the per-IP free quota). Empty = anonymous free tier.
