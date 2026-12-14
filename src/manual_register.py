@@ -2,7 +2,7 @@
 """Mode 4: manual solve in a real browser, then pure-HTTP continuation.
 
 Flow:
-  1. blowser opens the genuine Epic register page (installed Chrome). We fill
+  1. browser opens the genuine Epic register page (installed Chrome). We fill
      DOB -> email -> details and auto-press Continue to bring up the hCaptcha
      widget/popup. A HUMAN solves the popup in that window.
   2. The browser submits itself (its own Talon wrapper) until Epic shows the
@@ -31,8 +31,9 @@ from pathlib import Path
 
 import gen
 import proxy_pool
-from capture_captcha import (FIT_CHALLENGE_JS, _HCAP_JS, _fill_display_name, _load_blowser,
-                             _nonecap_args, _nonecap_executable, advance_nonecap_key)
+from capture_captcha import (FIT_CHALLENGE_JS, _HCAP_JS, _fill_display_name, _load_browser,
+                             _nonecap_args, _nonecap_executable, advance_nonecap_key,
+                             nonecap_key_index)
 
 LOGS = Path("logs")
 DATA = Path("data")  # runtime results; gitignored
@@ -94,6 +95,17 @@ def shot(b, name: str) -> None:
     try:
         LOGS.mkdir(exist_ok=True)
         b.screenshot(str(LOGS / name))
+    except Exception:
+        pass
+    _prune_logs()
+
+
+def _prune_logs(keep: int = 300) -> None:
+    """Keep logs/ bounded: a 24/7 run writes ~7 screenshots per account."""
+    try:
+        shots = sorted(LOGS.glob("*.png"), key=lambda p: p.stat().st_mtime)
+        for old in shots[:-keep]:
+            old.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -270,6 +282,8 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
             pass
 
     def arm() -> None:
+        if not sys.stdin.isatty():
+            return  # headless (HF Space): no keyboard, don't leak reader threads
         threading.Thread(target=_reader, daemon=True).start()
 
     arm()
@@ -281,8 +295,10 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
         print(">>> When done, press Enter in this terminal (auto-detection also works).", flush=True)
     start = time.monotonic()
     deadline = start + timeout
+    start_key_index = nonecap_key_index()
     zoomed = False
     saw_popup = False
+    init_resets = 0
     # Backup only: normally the widget never appears (the register POST goes
     # straight to the verification-code step). If it DOES appear, keep waiting
     # for it to settle, then return 'next-step' so the caller can submit again.
@@ -334,7 +350,8 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
             init_failed = bool(b.evaluate(CAPTCHA_INIT_FAILED_JS))
         except Exception:
             init_failed = False
-        if init_failed and now - last_init_reset_at >= 15.0:
+        if init_failed and init_resets < 3 and now - last_init_reset_at >= 15.0:
+            init_resets += 1
             last_init_reset_at = now
             print("[hcaptcha] 'Failed to initialize CAPTCHA' on page; "
                   "resetting widget and resubmitting", flush=True)
@@ -394,8 +411,8 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
     if auto:
         # A full timeout with the solver extension loaded usually means its
         # API key is out of credits or rejected: use the fallback key on the
-        # next browser launch.
-        advance_nonecap_key("hCaptcha timeout")
+        # next browser launch (unless a parallel worker already advanced it).
+        advance_nonecap_key("hCaptcha timeout", expected_index=start_key_index)
     return "timeout"
 
 
@@ -497,7 +514,7 @@ def browser_store_claim(client: "gen.EpicClient", cfg: "gen.Config", actions: li
     API calls from the PDP page origin with the browser's own fingerprint
     and the injected SSO session cookies sidesteps the transfer problem.
     """
-    open_browser = _load_blowser()
+    open_browser = _load_browser()
     ext_args = _nonecap_args()
     if hasattr(os, "geteuid") and os.geteuid() == 0 and "--no-sandbox" not in ext_args:
         ext_args = [*ext_args, "--no-sandbox"]
@@ -567,6 +584,8 @@ def browser_store_claim(client: "gen.EpicClient", cfg: "gen.Config", actions: li
                                                  "country": cfg.country,
                                                  "locale": cfg.locale}) or {}
             print(f"browser store claim steps: {result.get('steps')}", flush=True)
+            if not result.get("error") and not result.get("steps"):
+                result["error"] = "empty result from in-page claim (page navigated away?)"
             if not result.get("error"):
                 break
             # e.g. pricing 401 (session not established): one more pass via
@@ -771,9 +790,14 @@ def http_continue(cfg: gen.Config, identity: dict, mail: gen.TempMail,
                         "starting the next account")
             else:
                 gen.log(f"HTTP: waiting for promo code email (up to {cfg.webhook_timeout}s) -> webhook")
-                msg = mail.wait_for_message(mailbox["address"], mailbox["token"],
-                                            exclude_ids=seen_ids, timeout=cfg.webhook_timeout,
-                                            interval=cfg.webhook_poll)
+                try:
+                    msg = mail.wait_for_message(mailbox["address"], mailbox["token"],
+                                                exclude_ids=seen_ids, timeout=cfg.webhook_timeout,
+                                                interval=cfg.webhook_poll)
+                except Exception as exc:  # noqa: BLE001 - account is already claimed
+                    gen.log(f"warning: promo wait failed ({str(exc)[:160]}); "
+                            "account stays claimed, promo link not recorded")
+                    msg = None
                 if msg:
                     record["promo_email"] = {"subject": msg.get("subject"),
                                              "code": gen.extract_promo_code(msg),
@@ -816,9 +840,9 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
     print(f"mailbox: {gen.mask_email(ident['email'])} (domain={domain or 'random'})", flush=True)
 
     try:
-        open_browser = _load_blowser()
+        open_browser = _load_browser()
     except ImportError as exc:
-        print(f"ERROR: blowser not importable: {exc}", file=sys.stderr)
+        print(f"ERROR: browser not importable: {exc}", file=sys.stderr)
         return 2
 
     client = gen.EpicClient(cfg)  # only for the register URL; no bootstrap/HTTP here
@@ -827,7 +851,7 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
     browser_cookies: list = []
     browser_ua = ""
     browser_hints: dict | None = None
-    # NOTE: never pass locale= to blowser (blanks hCaptcha iframes; see capture_captcha).
+    # NOTE: never pass locale= to browser (blanks hCaptcha iframes; see capture_captcha).
     ext_args = _nonecap_args()
     ext_browser = _nonecap_executable() if ext_args else None
     launch_kwargs: dict = {"headless": False, "proxy": proxy or None, "profile": "temp",
@@ -920,7 +944,16 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
         shot(b, "manual4_challenge.png")
 
         state = ""
-        for _attempt in range(4):
+        # Unattended Space with no solver extension and no TTY: waiting for a
+        # human is pointless, so try once with a short grace instead of
+        # 4 × CAPTCHA_WAIT.
+        captcha_attempts = 4
+        if not ext_args and not sys.stdin.isatty():
+            captcha_attempts = 1
+            wait_s = min(wait_s, 90)
+            print("warning: no hCaptcha solver extension and no TTY; "
+                  "single captcha attempt with a short wait", file=sys.stderr, flush=True)
+        for _attempt in range(captcha_attempts):
             state = wait_for_solve(b, wait_s, auto=bool(ext_args))
             if state == "next-step":
                 click_submit(b)

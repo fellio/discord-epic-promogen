@@ -30,8 +30,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import gen
+import proxy_pool
 from capture_captcha import (FIT_CHALLENGE_JS, _HCAP_JS, _fill_display_name, _load_browser,
-                             _nonecap_args, _nonecap_executable, advance_nonecap_key)
+                             _nonecap_args, _nonecap_executable, advance_nonecap_key,
+                             nonecap_key_index)
 
 LOGS = Path("logs")
 DATA = Path("data")  # runtime results; gitignored
@@ -93,6 +95,17 @@ def shot(b, name: str) -> None:
     try:
         LOGS.mkdir(exist_ok=True)
         b.screenshot(str(LOGS / name))
+    except Exception:
+        pass
+    _prune_logs()
+
+
+def _prune_logs(keep: int = 300) -> None:
+    """Keep logs/ bounded: a 24/7 run writes ~7 screenshots per account."""
+    try:
+        shots = sorted(LOGS.glob("*.png"), key=lambda p: p.stat().st_mtime)
+        for old in shots[:-keep]:
+            old.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -269,6 +282,8 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
             pass
 
     def arm() -> None:
+        if not sys.stdin.isatty():
+            return  # headless (HF Space): no keyboard, don't leak reader threads
         threading.Thread(target=_reader, daemon=True).start()
 
     arm()
@@ -280,8 +295,10 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
         print(">>> When done, press Enter in this terminal (auto-detection also works).", flush=True)
     start = time.monotonic()
     deadline = start + timeout
+    start_key_index = nonecap_key_index()
     zoomed = False
     saw_popup = False
+    init_resets = 0
     # Backup only: normally the widget never appears (the register POST goes
     # straight to the verification-code step). If it DOES appear, keep waiting
     # for it to settle, then return 'next-step' so the caller can submit again.
@@ -333,7 +350,8 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
             init_failed = bool(b.evaluate(CAPTCHA_INIT_FAILED_JS))
         except Exception:
             init_failed = False
-        if init_failed and now - last_init_reset_at >= 15.0:
+        if init_failed and init_resets < 3 and now - last_init_reset_at >= 15.0:
+            init_resets += 1
             last_init_reset_at = now
             print("[hcaptcha] 'Failed to initialize CAPTCHA' on page; "
                   "resetting widget and resubmitting", flush=True)
@@ -393,8 +411,8 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
     if auto:
         # A full timeout with the solver extension loaded usually means its
         # API key is out of credits or rejected: use the fallback key on the
-        # next browser launch.
-        advance_nonecap_key("hCaptcha timeout")
+        # next browser launch (unless a parallel worker already advanced it).
+        advance_nonecap_key("hCaptcha timeout", expected_index=start_key_index)
     return "timeout"
 
 
@@ -566,6 +584,8 @@ def browser_store_claim(client: "gen.EpicClient", cfg: "gen.Config", actions: li
                                                  "country": cfg.country,
                                                  "locale": cfg.locale}) or {}
             print(f"browser store claim steps: {result.get('steps')}", flush=True)
+            if not result.get("error") and not result.get("steps"):
+                result["error"] = "empty result from in-page claim (page navigated away?)"
             if not result.get("error"):
                 break
             # e.g. pricing 401 (session not established): one more pass via
@@ -662,6 +682,7 @@ def http_continue(cfg: gen.Config, identity: dict, mail: gen.TempMail,
     client = None
     bootstrapped = False
     last_exc: Exception | None = None
+    rotated = False
     for attempt in range(3):
         try:
             client = gen.EpicClient(cfg)
@@ -680,8 +701,20 @@ def http_continue(cfg: gen.Config, identity: dict, mail: gen.TempMail,
         except Exception as exc:  # noqa: BLE001 - CF 403s rotate with the proxy IP
             last_exc = exc
             gen.log(f"bootstrap attempt {attempt + 1} failed: {str(exc)[:160]}; retrying")
+            if not rotated:  # one fresh exit IP per account, then give up
+                rotated = True
+                fresh = proxy_pool.fresh_proxy(f"bootstrap failed: {str(exc)[:80]}")
+                if fresh:
+                    old = cfg.proxy
+                    cfg.proxy = fresh
+                    if cfg.solver_proxy == old:
+                        cfg.solver_proxy = fresh
+                    gen.log("switched to a fresh proxy; retrying bootstrap")
+                    continue
             time.sleep(5)
     if not bootstrapped:
+        proxy_pool.report_network_failure(last_exc or Exception("bootstrap failed"),
+                                         "bootstrap")
         record["status"] = "http-bootstrap-failed"
         record["error"] = str(last_exc)[:300]
         return record, False
@@ -734,10 +767,15 @@ def http_continue(cfg: gen.Config, identity: dict, mail: gen.TempMail,
             # fetches itself. HTTP is only the fallback now.
             actions[:] = browser_store_claim(client, cfg, actions)
         except Exception as browser_exc:  # noqa: BLE001 - HTTP fallback below
+            proxy_pool.report_network_failure(browser_exc, "browser store claim")
             gen.log(f"browser store claim failed ({str(browser_exc)[:160]}); "
                     "trying the HTTP store/claim path once")
-            client.store_login()
-            actions[:] = client.claim_offers(actions)
+            try:
+                client.store_login()
+                actions[:] = client.claim_offers(actions)
+            except Exception as http_exc:
+                proxy_pool.report_network_failure(http_exc, "HTTP store claim")
+                raise
         record["status"] = "claimed"
         if cfg.webhook_url:
             if promo_wait_async:
@@ -752,9 +790,14 @@ def http_continue(cfg: gen.Config, identity: dict, mail: gen.TempMail,
                         "starting the next account")
             else:
                 gen.log(f"HTTP: waiting for promo code email (up to {cfg.webhook_timeout}s) -> webhook")
-                msg = mail.wait_for_message(mailbox["address"], mailbox["token"],
-                                            exclude_ids=seen_ids, timeout=cfg.webhook_timeout,
-                                            interval=cfg.webhook_poll)
+                try:
+                    msg = mail.wait_for_message(mailbox["address"], mailbox["token"],
+                                                exclude_ids=seen_ids, timeout=cfg.webhook_timeout,
+                                                interval=cfg.webhook_poll)
+                except Exception as exc:  # noqa: BLE001 - account is already claimed
+                    gen.log(f"warning: promo wait failed ({str(exc)[:160]}); "
+                            "account stays claimed, promo link not recorded")
+                    msg = None
                 if msg:
                     record["promo_email"] = {"subject": msg.get("subject"),
                                              "code": gen.extract_promo_code(msg),
@@ -834,6 +877,7 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
                 # Diagnose what actually rendered: CF block/challenge page,
                 # redirect to login/error, or a slow page that just needs
                 # more time. Title+URL+first body text pinpoints it.
+                blocked = False
                 try:
                     diag = b.evaluate(
                         "() => ({url: location.href, title: document.title, "
@@ -847,11 +891,25 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
                               f"htmlLen={diag.get('htmlLen')} bodyChildren={diag.get('bodyChildren')} "
                               f"text={str(diag.get('text', ''))[:300]!r}",
                               flush=True)
+                        text = str(diag.get("text", "")).lower()
+                        blocked = ("access denied" in text
+                                   or "request has been blocked" in text)
                 except Exception:
                     pass
+                if blocked:
+                    # Epic denied this exit IP outright: retrying the same
+                    # proxy cannot help. Rotate now and let the caller retry
+                    # the account on the fresh IP.
+                    fresh = proxy_pool.fresh_proxy("Epic access denied (blocked exit IP)")
+                    print("ERROR: Epic blocked this exit IP"
+                          + ("; rotated proxy - retrying the account" if fresh
+                             else "; could not rotate the proxy")
+                          + ". Screenshot: logs/manual4_loadfail.png", file=sys.stderr)
+                    return 3 if fresh else 2
                 b.wait(3.0)
         if not loaded:
             shot(b, "manual4_loadfail.png")
+            proxy_pool.report_failure("register page did not load (dead/slow proxy exit?)")
             print("ERROR: register page did not load after 3 attempts (dead proxy exit / "
                   "Cloudflare access denied on this exit IP is the usual cause). "
                   "Screenshot: logs/manual4_loadfail.png.", file=sys.stderr)
@@ -886,7 +944,16 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
         shot(b, "manual4_challenge.png")
 
         state = ""
-        for _attempt in range(4):
+        # Unattended Space with no solver extension and no TTY: waiting for a
+        # human is pointless, so try once with a short grace instead of
+        # 4 × CAPTCHA_WAIT.
+        captcha_attempts = 4
+        if not ext_args and not sys.stdin.isatty():
+            captcha_attempts = 1
+            wait_s = min(wait_s, 90)
+            print("warning: no hCaptcha solver extension and no TTY; "
+                  "single captcha attempt with a short wait", file=sys.stderr, flush=True)
+        for _attempt in range(captcha_attempts):
             state = wait_for_solve(b, wait_s, auto=bool(ext_args))
             if state == "next-step":
                 click_submit(b)

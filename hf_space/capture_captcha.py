@@ -54,16 +54,8 @@ from pathlib import Path
 
 import gen
 
-def _default_browser_dir() -> str:
-    """The bundled browser package (works in both the repo and the HF Space)."""
-    here = Path(__file__).resolve().parent
-    for candidate in (here / "browser", here.parent / "browser"):
-        if candidate.is_dir():
-            return str(candidate)
-    return str(here.parent / "browser")
-
-
-BROWSER_DIR = os.environ.get("BP_BROWSER_DIR", "") or _default_browser_dir()
+BROWSER_DIR = os.environ.get(
+    "BP_BROWSER_DIR", "/Users/harutoueda/Downloads/browser")
 
 # The hCaptcha challenge iframe is taller than a laptop viewport once Epic's
 # "One more step" modal is open, which hides the bottom controls ("Next" /
@@ -169,6 +161,8 @@ NONECAP_EXT_DIR = Path(__file__).resolve().parent / "extensions" / "nonecap"
 # startup, so a switch takes effect on the next launch, not mid-session.
 _NONECAP_KEY_LOCK = threading.Lock()
 _NONECAP_KEY_INDEX = 0
+_NONECAP_EXHAUSTED = False
+_NONECAP_ROTATE_SERIAL = 0
 
 
 def _nonecap_keys() -> list[str]:
@@ -191,22 +185,51 @@ def _active_nonecap_key() -> str:
         return keys[min(_NONECAP_KEY_INDEX, len(keys) - 1)]
 
 
-def advance_nonecap_key(reason: str = "") -> bool:
+def advance_nonecap_key(reason: str = "", expected_index: int | None = None) -> bool:
     """Use the next NoneCap key for subsequent browser launches.
 
     Called when a solve times out (credits exhausted / key rejected). Never
     wraps: the last key stays active. Returns True if a fallback was picked.
+    When no key is left, marks the free per-IP tier as active once.
+
+    `expected_index` guards against parallel workers all reacting to the same
+    failure: if another worker already advanced the key since this solve
+    started, this call does nothing.
     """
-    global _NONECAP_KEY_INDEX
+    global _NONECAP_KEY_INDEX, _NONECAP_EXHAUSTED, _NONECAP_ROTATE_SERIAL
     keys = _nonecap_keys()
     with _NONECAP_KEY_LOCK:
-        if _NONECAP_KEY_INDEX >= len(keys) - 1:
+        if expected_index is not None and expected_index != _NONECAP_KEY_INDEX:
             return False
-        _NONECAP_KEY_INDEX += 1
-        index = _NONECAP_KEY_INDEX
-    print(f"NoneCap: switching to fallback API key #{index + 1}"
-          f"{(' (' + reason + ')') if reason else ''} for the next launch", flush=True)
-    return True
+        if _NONECAP_KEY_INDEX < len(keys) - 1:
+            _NONECAP_KEY_INDEX += 1
+            index = _NONECAP_KEY_INDEX
+            switched = True
+        else:
+            if _NONECAP_EXHAUSTED:
+                return False  # already signalled; don't spam / bump again
+            switched = False
+            index = 0
+            _NONECAP_EXHAUSTED = True
+            _NONECAP_ROTATE_SERIAL += 1
+    if switched:
+        print(f"NoneCap: switching to fallback API key #{index + 1}"
+              f"{(' (' + reason + ')') if reason else ''} for the next launch", flush=True)
+    else:
+        print("NoneCap: no API-key credits left; the next account rotates to a "
+              "fresh proxy IP (100 free credits per IP)", flush=True)
+    return switched
+
+
+def nonecap_free_tier_active() -> bool:
+    """True once the API-key credits are exhausted (per-IP free tier in use)."""
+    return _NONECAP_EXHAUSTED
+
+
+def nonecap_key_index() -> int:
+    """Current index into the configured NoneCap key list."""
+    with _NONECAP_KEY_LOCK:
+        return _NONECAP_KEY_INDEX
 
 def _apply_nonecap_provision(ext_dir: Path) -> None:
     """Write provision.json so the extension starts with our API key.
@@ -228,11 +251,20 @@ def _apply_nonecap_provision(ext_dir: Path) -> None:
     payload = {"key": key,
                "settings": {"autoSolve": True, "style": "fast", "showOverlay": True}}
     try:
-        # Atomic replace: batch threads launch browsers concurrently; a
-        # half-written provision.json is rejected wholesale by the extension.
-        tmp = provision.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(tmp, provision)
+        # Atomic replace with a UNIQUE temp name: batch threads (and parallel
+        # Space/CLI processes) launch browsers concurrently. A shared
+        # "provision.json.tmp" lost the race - one writer's os.replace removed
+        # the temp file another writer was about to rename (ENOENT).
+        tmp = provision.with_name(
+            f"{provision.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+        try:
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, provision)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         print("NoneCap provision.json written (API-key credits)", flush=True)
     except Exception as exc:  # noqa: BLE001 - provisioning is best-effort
         print(f"warning: could not write NoneCap provision.json: {exc}", file=sys.stderr)

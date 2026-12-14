@@ -18,10 +18,15 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
+# Kill + restart the worker when accounts.jsonl has not changed for this long
+# (a wedged browser launch or deadlocked rotation would otherwise hang forever).
+WATCHDOG_TIMEOUT = int(os.environ.get("WORKER_WATCHDOG_TIMEOUT", "2700"))
 
 
 def _log(message: str) -> None:
@@ -148,29 +153,90 @@ def main() -> int:
     xvfb = start_xvfb()
     env = dict(os.environ)
     env.setdefault("PYTHONUNBUFFERED", "1")
-    child = subprocess.Popen([sys.executable, "-u", "manual_register24.py"],
-                             env=env, cwd=str(ROOT))
+
+    stopping = threading.Event()
+    current: dict = {"child": None}
+
+    def _stop_child(sig: int = signal.SIGTERM) -> None:
+        """Signal the child's whole process group (browsers included)."""
+        child = current.get("child")
+        if child is None or child.poll() is not None:
+            return
+        try:
+            os.killpg(os.getpgid(child.pid), sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                child.terminate()
+            except Exception:
+                pass
 
     def _forward(signum, frame):  # noqa: ARG001
         # The Space UI Stop sends SIGTERM to THIS process; without forwarding
         # it, manual_register24 + Chromium survive as orphans and a restart
         # ends up running two workers against the same data/logs.
-        _log(f"got signal {signum}; terminating worker child (pid {child.pid})")
-        try:
-            child.terminate()
-        except Exception:
-            pass
+        _log(f"got signal {signum}; terminating worker child")
+        stopping.set()
+        _stop_child()
 
     signal.signal(signal.SIGTERM, _forward)
     signal.signal(signal.SIGINT, _forward)
-    try:
-        rc = child.wait()
-    finally:
-        if child.poll() is None:
-            child.terminate()
-        backup_data()
-        if xvfb is not None:
-            xvfb.terminate()
+
+    # data/ lives on ephemeral Space storage: mirror it to the dataset after
+    # every new account instead of only when the (endless) worker exits.
+    def _backup_watcher() -> None:
+        last = None
+        while not stopping.wait(60):
+            f = DATA / "accounts.jsonl"
+            try:
+                stamp = (f.stat().st_mtime_ns, f.stat().st_size)
+            except OSError:
+                continue
+            if stamp != last:
+                last = stamp
+                backup_data()
+
+    threading.Thread(target=_backup_watcher, name="backup", daemon=True).start()
+
+    rc = 0
+    while not stopping.is_set():
+        child = subprocess.Popen([sys.executable, "-u", "manual_register24.py"],
+                                 env=env, cwd=str(ROOT), start_new_session=True)
+        current["child"] = child
+        # Watchdog: a wedged child (deadlocked proxy rotation, browser launch
+        # that never returns, ...) would otherwise hang forever with no output.
+        # Kill it when the data file has not changed for a long time.
+        progress = {"at": time.monotonic(), "stamp": None}
+
+        def _watch(c: subprocess.Popen = child) -> None:
+            while c.poll() is None and not stopping.wait(120):
+                f = DATA / "accounts.jsonl"
+                try:
+                    stamp = (f.stat().st_mtime_ns, f.stat().st_size)
+                except OSError:
+                    stamp = None
+                if stamp != progress["stamp"]:
+                    progress["stamp"] = stamp
+                    progress["at"] = time.monotonic()
+                if time.monotonic() - progress["at"] > WATCHDOG_TIMEOUT:
+                    _log(f"worker made no progress for {WATCHDOG_TIMEOUT}s; killing it")
+                    _stop_child(signal.SIGKILL)
+                    return
+
+        threading.Thread(target=_watch, name="watchdog", daemon=True).start()
+        try:
+            rc = child.wait()
+        finally:
+            if child.poll() is None:
+                _stop_child()
+            current["child"] = None
+            backup_data()
+        if stopping.is_set():
+            break
+        _log(f"worker exited with code {rc}; restarting in 30s")
+        if stopping.wait(30):
+            break
+    if xvfb is not None:
+        xvfb.terminate()
     return rc
 
 

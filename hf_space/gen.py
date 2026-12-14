@@ -104,7 +104,7 @@ DEFAULT_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 )
-DEFAULT_TEMPMAIL_BASE = "https://temp-mail.example.workers.dev"
+DEFAULT_TEMPMAIL_BASE = "https://temp-mail.bogyupyo643.workers.dev"
 DEFAULT_HCAPTCHA_SKILL_DIR = Path.home() / ".config" / "devin" / "skills" / "hcaptcha"
 DEFAULT_HCAPTCHA_SCRIPT_DIR = DEFAULT_HCAPTCHA_SKILL_DIR / "scripts"
 # Fallback domain used only if the worker reports no domains. By default a
@@ -296,22 +296,6 @@ def extract_promo_code(message: dict) -> str | None:
 
 
 class TempMail:
-    """Client for a temp-mail HTTP API (bring your own compatible service).
-
-    Contract - any server implementing these endpoints works:
-      GET  {base}/health
-           -> {"addressDomains": ["example.com", ...]}          (optional)
-      POST {base}/create   {"domain": "<domain>"?}
-           -> {"address": "<inbox@domain>", "token": "<inbox token>"}
-      GET  {base}/messages?address=<inbox>&token=<token>
-           -> {"messages": [{"id", "subject", "text", "html", "from"}, ...]}
-
-    TEMPMAIL_BASE selects the server; TEMPMAIL_CREATE_API_KEY is sent as a
-    Bearer token when set. Common response variants (email/password/...,
-    data/items lists, dict-shaped "from") are normalized below, so other mail
-    APIs only need a tiny shim if their paths differ.
-    """
-
     def __init__(self, base: str, api_key: str = "", timeout: int = 25):
         import requests
         self.base = base.rstrip("/")
@@ -326,15 +310,9 @@ class TempMail:
         return h
 
     def health(self) -> dict:
-        """Domain list when the server offers it; never fatal."""
-        try:
-            r = self.http.get(f"{self.base}/health", headers=self._headers(),
-                              timeout=self.timeout)
-            r.raise_for_status()
-            data = r.json()
-            return data if isinstance(data, dict) else {}
-        except Exception:  # noqa: BLE001 - /health is optional
-            return {}
+        r = self.http.get(f"{self.base}/health", headers=self._headers(), timeout=self.timeout)
+        r.raise_for_status()
+        return r.json()
 
     def create(self, domain: str | None = None) -> dict:
         body = {"domain": domain} if domain else {}
@@ -342,19 +320,10 @@ class TempMail:
                            timeout=self.timeout)
         if r.status_code >= 400:
             raise EpicError(f"temp-mail /create failed: {r.status_code} {r.text[:300]}")
-        try:
-            data = r.json()
-        except Exception:  # noqa: BLE001 - non-JSON error body
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        # Normalize common field names so other mail APIs can be adapted.
-        address = data.get("address") or data.get("email") or ""
-        token = (data.get("token") or data.get("password")
-                 or data.get("auth_token") or "")
-        if not address or not token:
+        data = r.json()
+        if not data.get("address") or not data.get("token"):
             raise EpicError(f"temp-mail /create unexpected response: {str(data)[:200]}")
-        return {**data, "address": address, "token": token}
+        return data
 
     def messages(self, address: str, token: str) -> list[dict]:
         r = self.http.get(
@@ -363,27 +332,7 @@ class TempMail:
             headers=self._headers(), timeout=self.timeout)
         if r.status_code >= 400:
             raise EpicError(f"temp-mail /messages failed: {r.status_code} {r.text[:200]}")
-        payload = r.json()
-        if isinstance(payload, list):
-            items = payload
-        elif isinstance(payload, dict):
-            items = (payload.get("messages") or payload.get("data")
-                     or payload.get("items") or [])
-        else:
-            items = []
-        out: list[dict] = []
-        for msg in items:
-            if not isinstance(msg, dict):
-                continue
-            norm = dict(msg)
-            norm["id"] = (msg.get("id") or msg.get("_id") or msg.get("uid")
-                          or msg.get("messageId"))
-            sender = msg.get("from")
-            if isinstance(sender, dict):
-                sender = sender.get("address") or sender.get("name") or ""
-            norm["from"] = sender or ""
-            out.append(norm)
-        return out
+        return r.json().get("messages") or []
 
     def wait_code(self, address: str, token: str, timeout: int = 180,
                   interval: float = 3.0, tried: set[str] | None = None) -> str:
@@ -392,7 +341,7 @@ class TempMail:
         while time.time() < deadline:
             try:
                 msgs = self.messages(address, token)
-            except EpicError:
+            except Exception:  # noqa: BLE001 - transient mail/network errors retry
                 msgs = []
             # newest first from the worker; scan all, skip already-tried codes
             for msg in msgs:
@@ -410,7 +359,7 @@ class TempMail:
         while time.time() < deadline:
             try:
                 msgs = self.messages(address, token)
-            except EpicError:
+            except Exception:  # noqa: BLE001 - transient mail/network errors retry
                 msgs = []
             for msg in msgs:
                 if msg.get("id") not in exclude_ids:
@@ -1132,7 +1081,8 @@ class EpicClient:
         bin_path, profile = self._resolve_cfsolve()
         if bin_path is None or profile is None:
             return None
-        workdir = Path(tempfile.mkdtemp(prefix="cfsolve-")) / "solve"
+        workroot = Path(tempfile.mkdtemp(prefix="cfsolve-"))
+        workdir = workroot / "solve"
         cmd = [str(bin_path), "--page", url, str(workdir), "--solve",
                "--fingerprint", str(profile)]
         if self.proxy:
@@ -1143,6 +1093,8 @@ class EpicClient:
         except Exception as exc:  # noqa: BLE001
             log(f"cfsolve failed to run: {exc}")
             return None
+        finally:
+            shutil.rmtree(workroot, ignore_errors=True)  # 24/7 loop: no disk growth
         out = proc.stdout or ""
         m = re.search(r"cf_clearance=([^\s\"']+)", out) or \
             re.search(r"cf_clearance[\":=\s]+([A-Za-z0-9_.\-]{30,})", out)
@@ -1641,6 +1593,7 @@ class EpicClient:
             m = re.search(r"(P1_[A-Za-z0-9_\-\.]+)", proc.stdout or "")
             if m:
                 token = m.group(1)
+        shutil.rmtree(work, ignore_errors=True)  # 24/7 loop: no disk growth
         if not token:
             raise EpicError(
                 f"hcaptcha solve failed (rc={proc.returncode}). "
@@ -2386,7 +2339,7 @@ def run_accounts(cfg: Config, *, count: int = 1, workers: int = 1, delay: float 
 
 
 # --------------------------------------------------------------------------
-# Interactive mode - the default when gen.py runs without flags
+# Interactive mode (対話形式) — the default when gen.py runs without flags
 # --------------------------------------------------------------------------
 
 def ask_str(question: str, default: str = "") -> str:
@@ -2423,7 +2376,7 @@ def ask_yn(question: str, default: bool) -> bool:
 
 
 def interactive_main() -> int:
-    """Interactive: read defaults from .env, ask the few run choices, then generate."""
+    """対話形式: read defaults from .env, ask the few run choices, then generate."""
     load_dotenv()
     print("Epic Nitro promo account generator — interactive mode")
     print("Defaults come from .env; press Enter to accept what's shown.\n")

@@ -35,6 +35,7 @@ LOG_LINES: collections.deque[str] = collections.deque(maxlen=500)
 LOG_LOCK = threading.Lock()
 PROC: subprocess.Popen | None = None
 PROC_LOCK = threading.Lock()
+RESTART_LOCK = threading.Lock()
 
 
 def _env_flag(name: str, default: str = "1") -> bool:
@@ -44,10 +45,16 @@ def _env_flag(name: str, default: str = "1") -> bool:
 def _pump(proc: subprocess.Popen) -> None:
     """Copy the worker's combined output into the UI log buffer."""
     assert proc.stdout is not None
-    for raw in proc.stdout:
-        line = raw.rstrip("\n")
-        with LOG_LOCK:
-            LOG_LINES.append(line)
+    try:
+        for raw in proc.stdout:
+            line = raw.rstrip("\n")
+            with LOG_LOCK:
+                LOG_LINES.append(line)
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
     with LOG_LOCK:
         LOG_LINES.append(f"[worker exited with code {proc.returncode}]")
 
@@ -98,7 +105,8 @@ def log_text() -> str:
 
 
 def refresh() -> tuple[str, str]:
-    running = PROC is not None and PROC.poll() is None
+    with PROC_LOCK:
+        running = PROC is not None and PROC.poll() is None
     return log_text(), "running" if running else "stopped"
 
 
@@ -117,8 +125,9 @@ def refresh_all() -> tuple[str, str, str | None]:
 
 
 def restart_worker() -> str:
-    stop_worker()
-    return start_worker()
+    with RESTART_LOCK:   # two quick clicks must not leave two workers running
+        stop_worker()
+        return start_worker()
 
 
 @spaces.GPU

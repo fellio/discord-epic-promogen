@@ -211,10 +211,12 @@ class ProxyPool:
         self.target_count = max(1, target_count or int(os.environ.get("PROXY_POOL_SIZE", "3") or 3))
         self.state_file = state_file if state_file is not None else STATE_FILE
         self._lock = threading.Lock()
+        self._gen_lock = threading.Lock()   # serialises proxy generation only
         self._local = threading.local()
         self.rotate_pending = False
+        self._gen_failures = 0
+        self._gen_next_try = 0.0
         state = self._load()
-        self.serial = int(state.get("serial") or 0)
         self.key_proxy = state.get("key_proxy") or base_proxy
         self.leases: list[dict] = [
             {"url": str(p.get("url")), "uses": int(p.get("uses") or 0)}
@@ -241,7 +243,6 @@ class ProxyPool:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.state_file.with_suffix(".json.tmp")
             tmp.write_text(json.dumps({
-                "serial": self.serial,
                 "key_proxy": self.key_proxy,
                 "proxies": self.leases,
                 "known": self.known,
@@ -269,14 +270,15 @@ class ProxyPool:
         """Generate a fresh proxy immediately; returns it ('' when it failed)."""
         with self._lock:
             self.rotate_pending = False
-            self.serial = capture_captcha.nonecap_rotate_serial()
-            fresh = self._new_proxy_locked(reason)
-            if fresh:
+        with self._gen_lock:   # never hold self._lock across network I/O
+            fresh = self._new_proxy(reason)
+        if fresh:
+            with self._lock:
                 self.key_proxy = fresh
                 self.leases.append({"url": fresh, "uses": 1})
                 self._local.lease = fresh
                 self._save()
-            return fresh
+        return fresh
 
     # -- proxy generation -------------------------------------------------
     def _accept_worker_proxy(self, proxy: str) -> str:
@@ -309,7 +311,7 @@ class ProxyPool:
             if ok:
                 self.account_uses[sid] = self.account_uses.get(sid, 0) + 1
                 return ok
-        proxy = worker_create()
+        proxy = worker_create(timeout=300)
         return self._accept_worker_proxy(proxy) if proxy else ""
 
     def _generate_local(self) -> str:
@@ -328,43 +330,70 @@ class ProxyPool:
                 print(f"proxy rotation failed: {str(exc2)[:200]}", flush=True)
                 return ""
 
-    def _new_proxy_locked(self, reason: str) -> str:
+    def _new_proxy(self, reason: str) -> str:
+        """Generate a proxy (slow: network + subprocess). Never holds _lock."""
         fresh = self._renew_via_worker() or self._generate_local()
+        with self._lock:
+            if fresh:
+                self._gen_failures = 0
+                self._gen_next_try = 0.0
+                self.known = [fresh] + [p for p in self.known if p != fresh][:4]
+            else:
+                # Back off instead of retrying a failing generator on every
+                # account (30s, 60s, ... capped at 10 min).
+                self._gen_failures += 1
+                self._gen_next_try = time.monotonic() + min(
+                    600.0, 30.0 * (2 ** (self._gen_failures - 1)))
         if fresh:
             print(f"proxy rotated: {_short(fresh)}"
                   f"{(' (' + reason + ')') if reason else ''}", flush=True)
-            self.known = [fresh] + [p for p in self.known if p != fresh][:4]
         return fresh
+
+    def _take_lease_locked(self) -> str:
+        """Use the least-used live lease (or the base proxy when none is left)."""
+        if not self.leases:
+            self._local.lease = self.base
+            return self.base
+        lease = min(self.leases, key=lambda p: (p["uses"], p["url"]))
+        lease["uses"] += 1
+        self._local.lease = lease["url"]
+        self._save()
+        return lease["url"]
 
     # -- per-account lease ------------------------------------------------
     def acquire(self) -> str:
         """Proxy for the next account (one lease per parallel worker)."""
+        rotate = False
         with self._lock:
             if not capture_captcha.nonecap_free_tier_active():
                 # API-key mode: one proxy; rotate only after a reported failure.
-                if self.rotate_pending:
-                    self.rotate_pending = False
-                    fresh = self._new_proxy_locked("network failure")
-                    if fresh:
-                        self.key_proxy = fresh
-                        self._save()
-                self._local.lease = self.key_proxy
-                return self.key_proxy
-            self.serial = capture_captcha.nonecap_rotate_serial()
-            self.leases = [p for p in self.leases if p["uses"] < self.max_uses]
-            # Top up slowly: at most one new proxy per acquire keeps workers
-            # moving, and 3 workers fill the pool within a few accounts.
-            if len(self.leases) < self.target_count:
-                fresh = self._new_proxy_locked("free-tier pool")
-                if fresh:
-                    self.leases.append({"url": fresh, "uses": 0})
-            if not self.leases:
-                return self.base  # rotation unavailable: keep the old proxy
-            lease = min(self.leases, key=lambda p: (p["uses"], p["url"]))
-            lease["uses"] += 1
-            self._local.lease = lease["url"]
-            self._save()
-            return lease["url"]
+                rotate = self.rotate_pending
+                self.rotate_pending = False
+                if not rotate:
+                    self._local.lease = self.key_proxy
+                    return self.key_proxy
+            else:
+                self.rotate_pending = False   # lease retirement already handled it
+                self.leases = [p for p in self.leases if p["uses"] < self.max_uses]
+                need_proxy = len(self.leases) < self.target_count
+                if not need_proxy or time.monotonic() < self._gen_next_try:
+                    return self._take_lease_locked()
+        # Generation happens OUTSIDE self._lock (it can take minutes). If
+        # another worker is already generating, don't wait: use a lease.
+        if not self._gen_lock.acquire(blocking=False):
+            with self._lock:
+                return self._take_lease_locked()
+        try:
+            fresh = self._new_proxy("network failure" if rotate else "free-tier pool")
+        finally:
+            self._gen_lock.release()
+        with self._lock:
+            if fresh:
+                self.leases.append({"url": fresh, "uses": 1})
+                self._local.lease = fresh
+                self._save()
+                return fresh
+            return self._take_lease_locked()
 
 
 # ---------------------------------------------------------------------------
