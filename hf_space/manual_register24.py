@@ -90,7 +90,8 @@ def main() -> int:
     import manual_register as mr
     import proxy_pool
 
-    pool = proxy_pool.ProxyPool(PROXY, max_uses=PROXY_MAX_USES)
+    pool = proxy_pool.ProxyPool(PROXY, max_uses=PROXY_MAX_USES,
+                                target_count=PARALLEL)
     proxy_pool.set_active_pool(pool)
 
     counter = 0

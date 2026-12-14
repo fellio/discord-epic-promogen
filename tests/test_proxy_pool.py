@@ -14,9 +14,14 @@ import proxy_pool
 class ProxyPoolTest(unittest.TestCase):
     def setUp(self):
         self._saved = (capture_captcha._NONECAP_EXHAUSTED,
-                       capture_captcha._NONECAP_ROTATE_SERIAL)
+                       capture_captcha._NONECAP_ROTATE_SERIAL,
+                       capture_captcha._NONECAP_KEY_INDEX)
         capture_captcha._NONECAP_EXHAUSTED = False
         capture_captcha._NONECAP_ROTATE_SERIAL = 0
+        self._saved_env = {k: os.environ.get(k) for k in
+                           ("NONECAP_USER_KEY", "NONECAP_FALLBACK_KEYS")}
+        os.environ["NONECAP_USER_KEY"] = "nc_live_primary"
+        os.environ.pop("NONECAP_FALLBACK_KEYS", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.calls: list[int] = []
         self._gen = proxy_pool.generate_local_proxy
@@ -27,12 +32,18 @@ class ProxyPoolTest(unittest.TestCase):
     def tearDown(self):
         proxy_pool.generate_local_proxy = self._gen
         (capture_captcha._NONECAP_EXHAUSTED,
-         capture_captcha._NONECAP_ROTATE_SERIAL) = self._saved
+         capture_captcha._NONECAP_ROTATE_SERIAL,
+         capture_captcha._NONECAP_KEY_INDEX) = self._saved
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
         self.tmp.cleanup()
 
-    def _pool(self) -> proxy_pool.ProxyPool:
+    def _pool(self, target=1, max_uses=9) -> proxy_pool.ProxyPool:
         return proxy_pool.ProxyPool("https://base.proxy.example.com:7119",
-                                    max_uses=9,
+                                    max_uses=max_uses, target_count=target,
                                     state_file=Path(self.tmp.name) / "pool.json")
 
     def test_key_mode_never_rotates(self):
@@ -43,20 +54,19 @@ class ProxyPoolTest(unittest.TestCase):
 
     def test_free_tier_rotates_every_max_uses(self):
         capture_captcha._NONECAP_EXHAUSTED = True
-        pool = self._pool()
+        pool = self._pool(max_uses=9)
         got = [pool.acquire() for _ in range(10)]
         self.assertEqual(len(set(got[:9])), 1)   # 9 accounts share one IP
         self.assertNotEqual(got[9], got[0])      # the 10th gets a fresh IP
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 2)     # initial lease + 1 replacement
 
-    def test_exhaustion_serial_forces_rotation(self):
+    def test_pool_keeps_one_proxy_per_worker(self):
         capture_captcha._NONECAP_EXHAUSTED = True
-        pool = self._pool()
-        pool.acquire()
-        before = len(self.calls)
-        capture_captcha._NONECAP_ROTATE_SERIAL += 1
-        pool.acquire()
-        self.assertEqual(len(self.calls), before + 1)
+        pool = self._pool(target=3)
+        got = [pool.acquire() for _ in range(6)]
+        self.assertEqual(len(set(got[:3])), 3)   # first 3 accounts: 3 IPs
+        self.assertEqual(got[3], got[0])         # then least-used again
+        self.assertEqual(len(pool.leases), 3)
 
     def test_state_survives_reload(self):
         capture_captcha._NONECAP_EXHAUSTED = True
@@ -64,21 +74,22 @@ class ProxyPoolTest(unittest.TestCase):
         first = pool.acquire()
         again = self._pool().acquire()
         self.assertEqual(first, again)
-        self.assertEqual(len(self.calls), 0)
-        self.assertEqual(self._pool().uses, 2)
+        self.assertEqual(len(self.calls), 1)     # generated once, then reused
+        self.assertEqual(self._pool().leases[0]["uses"], 2)
 
-    def test_network_failure_rotates_next_acquire(self):
+    def test_network_failure_retires_this_workers_proxy(self):
+        capture_captcha._NONECAP_EXHAUSTED = True
         pool = self._pool()
         proxy_pool.set_active_pool(pool)
         try:
             first = pool.acquire()
-            self.assertEqual(len(self.calls), 0)
+            self.assertEqual(len(self.calls), 1)   # initial lease
             proxy_pool.report_failure("429 Too Many Requests")
             second = pool.acquire()
         finally:
             proxy_pool.set_active_pool(None)
         self.assertNotEqual(first, second)
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 2)       # replaced after the failure
 
     def test_is_network_failure(self):
         self.assertTrue(proxy_pool.is_network_failure(
@@ -129,7 +140,6 @@ class ProxyPoolTest(unittest.TestCase):
             proxy_pool.worker_create = lambda timeout=900: created.append(1) or ""
             proxy_pool.worker_reissue = lambda sid: ""
             pool = self._pool()
-            pool.request_rotation("test")
             fresh = pool.acquire()
         finally:
             (proxy_pool.worker_accounts, proxy_pool.proxy_exit_ip,
@@ -159,7 +169,6 @@ class ProxyPoolTest(unittest.TestCase):
             proxy_pool.worker_reissue = lambda sid: reissued.append(sid) or ""
             pool = self._pool()
             pool.used_ips = ["9.9.9.9"]
-            pool.request_rotation("test")
             fresh = pool.acquire()
         finally:
             (proxy_pool.worker_accounts, proxy_pool.proxy_exit_ip,
@@ -180,6 +189,15 @@ class ProxyPoolTest(unittest.TestCase):
             proxy_pool.set_active_pool(None)
         self.assertNotEqual(before, fresh)
         self.assertIn("proxy.example.com", fresh)
+
+    def test_exhaustion_is_signalled_once(self):
+        capture_captcha._NONECAP_EXHAUSTED = False
+        capture_captcha._NONECAP_ROTATE_SERIAL = 0
+        capture_captcha.advance_nonecap_key("test")
+        serial = capture_captcha._NONECAP_ROTATE_SERIAL
+        self.assertTrue(capture_captcha._NONECAP_EXHAUSTED)
+        self.assertFalse(capture_captcha.advance_nonecap_key("test again"))
+        self.assertEqual(capture_captcha._NONECAP_ROTATE_SERIAL, serial)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ Default mode is an Epic CAPTCHA Relay, ported from
 with the REAL sitekey + enterprise rqdata from this Talon session. Because
 `host=www.epicgames.com` gives the challenge iframe Epic's host, the
 domain-bound sitekey works on the relay page. The page is opened in a
-browser-controlled Chrome window (same proxy/exit IP and a consistent
+blowser-controlled Chrome window (same proxy/exit IP and a consistent
 fingerprint), so no separate browser app is launched and the page can
 auto-fit a tall challenge.
 
@@ -23,11 +23,11 @@ auto-fit a tall challenge.
 The solved P1_ token and E1_ resp_key are posted back to the relay automatically
 and written to --out. Optional alternatives:
 
-  --system-browser  open the relay in your current browser instead of browser.
-  --browser         drive the real register page with browser instead (legacy;
+  --system-browser  open the relay in your current browser instead of blowser.
+  --blowser         drive the real register page with blowser instead (legacy;
                     Epic may passive-pass the form without showing a challenge).
   --manual          mode 4 (recommended full path): solve on the real register
-                    page in browser by hand, close the browser, finish over
+                    page in blowser by hand, close the browser, finish over
                     HTTP (email verify -> purchases -> promo email -> webhook).
   --manual-browser  mode 5: saved all-browser variant (code entry in browser).
 
@@ -54,16 +54,8 @@ from pathlib import Path
 
 import gen
 
-def _default_browser_dir() -> str:
-    """The bundled browser package (works in both the repo and the HF Space)."""
-    here = Path(__file__).resolve().parent
-    for candidate in (here / "browser", here.parent / "browser"):
-        if candidate.is_dir():
-            return str(candidate)
-    return str(here.parent / "browser")
-
-
-BROWSER_DIR = os.environ.get("BP_BROWSER_DIR", "") or _default_browser_dir()
+BLOWSER_DIR = os.environ.get(
+    "BP_BLOWSER_DIR", "/Users/harutoueda/Downloads/blowser")
 
 # The hCaptcha challenge iframe is taller than a laptop viewport once Epic's
 # "One more step" modal is open, which hides the bottom controls ("Next" /
@@ -71,7 +63,7 @@ BROWSER_DIR = os.environ.get("BP_BROWSER_DIR", "") or _default_browser_dir()
 # and if it overflows, scales the WHOLE page down just enough to fit. CSS zoom
 # keeps hit-testing and layout consistent (including the iframe content), so
 # the challenge stays fully clickable. Shared by the relay page and the
-# browser-driven register page.
+# blowser-driven register page.
 FIT_CHALLENGE_JS = r"""() => {
   const html = document.documentElement;
   const frames = [...document.querySelectorAll('iframe')].filter(
@@ -108,11 +100,11 @@ FIT_CHALLENGE_JS = r"""() => {
 }"""
 
 
-def _load_browser():
-    """Import browser from BP_BROWSER_DIR (or the installed package)."""
-    if Path(BROWSER_DIR).is_dir() and BROWSER_DIR not in sys.path:
-        sys.path.insert(0, BROWSER_DIR)
-    from browser import open_browser
+def _load_blowser():
+    """Import blowser from BP_BLOWSER_DIR (or the installed package)."""
+    if Path(BLOWSER_DIR).is_dir() and BLOWSER_DIR not in sys.path:
+        sys.path.insert(0, BLOWSER_DIR)
+    from blowser import open_browser
     return open_browser
 
 
@@ -148,7 +140,7 @@ def _session_wrapper(client: gen.EpicClient) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# A) browser (system Chrome, no Chrome for Testing)
+# A) blowser (system Chrome, no Chrome for Testing)
 # ---------------------------------------------------------------------------
 _HCAP_JS = """() => {
     const h = window.hcaptcha;
@@ -209,6 +201,8 @@ def advance_nonecap_key(reason: str = "") -> bool:
             index = _NONECAP_KEY_INDEX
             switched = True
         else:
+            if _NONECAP_EXHAUSTED:
+                return False  # already signalled; don't spam / bump again
             switched = False
             index = 0
             _NONECAP_EXHAUSTED = True
@@ -285,7 +279,7 @@ def _nonecap_args() -> list[str]:
              f"--load-extension={ext_dir}"]
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         # Chromium refuses to start as root without --no-sandbox (containers).
-        # browser spawns the browser with os.posix_spawn, so this flag has to
+        # blowser spawns the browser with os.posix_spawn, so this flag has to
         # ride along in the extra args.
         flags.append("--no-sandbox")
     return flags
@@ -296,7 +290,7 @@ def _nonecap_executable() -> str | None:
 
     Google Chrome 137+ ignores --load-extension on Windows/macOS, so with the
     NoneCap extension enabled we prefer a Chrome for Testing / Chromium build
-    (browser cache or Playwright cache). EPIC_NONECAP_BROWSER overrides.
+    (blowser cache or Playwright cache). EPIC_NONECAP_BROWSER overrides.
     Returns None to keep the default browser.
     """
     override = os.environ.get("EPIC_NONECAP_BROWSER", "").strip()
@@ -321,7 +315,7 @@ def _nonecap_executable() -> str | None:
     if linux_pw.is_dir():
         candidates += sorted(linux_pw.glob("chromium-*/chrome-linux/chrome"), reverse=True)
         candidates += sorted(linux_pw.glob("chromium-*/chrome-linux64/chrome"), reverse=True)
-    cache = Path.home() / "Library" / "Caches" / "browser"
+    cache = Path.home() / "Library" / "Caches" / "blowser"
     if cache.is_dir():
         candidates += sorted(cache.glob("**/Chromium.app/Contents/MacOS/Chromium"))
         candidates += sorted(cache.glob("**/*.app/Contents/MacOS/*"))
@@ -353,16 +347,16 @@ def solve_cf_clearance_browser(url: str, proxy: str = "") -> tuple[str, str] | N
 
     Fallback for environments without a working cfsolve build (e.g. the HF
     Space: Linux, where the bundled cfsolve binary is macOS arm64). Opens the
-    challenged URL in browser/Chromium, waits for Cloudflare's managed
+    challenged URL in blowser/Chromium, waits for Cloudflare's managed
     challenge to pass, and returns (cf_clearance, navigator UA). The caller
     (gen.EpicClient) applies the cookie together with that UA, since a
     clearance is bound to exit IP + UA. Returns None on timeout/failure.
     """
     timeout_s = float(os.environ.get("EPIC_CF_BROWSER_TIMEOUT", "75") or 75)
     try:
-        open_browser = _load_browser()
+        open_browser = _load_blowser()
     except ImportError as exc:
-        print(f"browser cf solver: browser not importable: {exc}", flush=True)
+        print(f"browser cf solver: blowser not importable: {exc}", flush=True)
         return None
     args = _nonecap_args()
     if hasattr(os, "geteuid") and os.geteuid() == 0 and "--no-sandbox" not in args:
@@ -471,21 +465,21 @@ def _fill_display_name(b, tries: int = 4) -> str:
     raise RuntimeError("no available display name found")
 
 
-def run_browser(args, cfg, client) -> int:
+def run_blowser(args, cfg, client) -> int:
     try:
-        open_browser = _load_browser()
+        open_browser = _load_blowser()
     except ImportError as exc:
-        print(f"ERROR: browser not importable from {BROWSER_DIR}: {exc}", file=sys.stderr)
+        print(f"ERROR: blowser not importable from {BLOWSER_DIR}: {exc}", file=sys.stderr)
         return 2
 
     month = int(client.cfg.dob.split("-")[1])
     email = f"captchaprobe{secrets.randbelow(100000)}@gmo.cc.cd"
     first, last = gen.rand_name(), gen.rand_name()
     display_name = gen.rand_display_name_fallback()
-    print("Opening INSTALLED Chrome via browser — solve the hCaptcha in the window.",
+    print("Opening INSTALLED Chrome via blowser — solve the hCaptcha in the window.",
           flush=True)
-    # NOTE: never pass locale= to browser here. With an explicit locale,
-    # browser applies Emulation.setLocaleOverride to the hCaptcha iframes as
+    # NOTE: never pass locale= to blowser here. With an explicit locale,
+    # blowser applies Emulation.setLocaleOverride to the hCaptcha iframes as
     # well, which makes the widget render blank/unclickable (verified live:
     # omitted locale -> checkbox renders, with locale -> white box).
     with open_browser(headless=args.headless, proxy=cfg.proxy or None, profile="temp") as b:
@@ -516,7 +510,7 @@ def run_browser(args, cfg, client) -> int:
         # attempt. This POST fails with captcha_invalid (no account is
         # created) but makes the widget show its challenge so it can be solved.
         # The button is disabled until the widget validates, so enable it for
-        # this one triggering click (a real/trusted click via browser).
+        # this one triggering click (a real/trusted click via blowser).
         try:
             b.evaluate("() => { const btn=document.querySelector('#btn-submit');"
                        " if (btn) btn.disabled=false; }", world="isolated")
@@ -573,12 +567,12 @@ def run_browser(args, cfg, client) -> int:
 
 
 # ---------------------------------------------------------------------------
-# B) Epic hCaptcha Relay — served on localhost, solved in a browser Chrome
+# B) Epic hCaptcha Relay — served on localhost, solved in a blowser Chrome
 #
 # Ported from discord-tools/discord-hcaptcha + discord-tools/qr: the key trick
 # is `host=www.epicgames.com` on api.js, which makes the challenge iframe use
 # Epic's host, together with the real sitekey + rqdata from Talon. The page is
-# opened in a browser-controlled Chrome window that reuses the Talon proxy and
+# opened in a blowser-controlled Chrome window that reuses the Talon proxy and
 # applies a consistent fingerprint; --system-browser falls back to a tab in the
 # browser the user is already using.
 # ---------------------------------------------------------------------------
@@ -600,7 +594,7 @@ button.secondary{background:#4e5058}button:disabled{opacity:.5;cursor:not-allowe
 </style></head><body><main>
 <h1>Epic CAPTCHA Relay</h1>
 <p>Solve the challenge below. The token is sent back automatically.
-This page runs in a browser-controlled Chrome — no separate app was launched.
+This page runs in a blowser-controlled Chrome — no separate app was launched.
 If the challenge is taller than your window, the page scales it down
 automatically so the checkbox and Next stay visible.</p>
 <div id="hcaptcha-container"></div>
@@ -842,16 +836,16 @@ def run_relay(args, cfg, client) -> int:
         open_browser = None
         if not args.system_browser:
             try:
-                open_browser = _load_browser()
+                open_browser = _load_blowser()
             except ImportError as exc:
-                print(f"browser unavailable ({exc}); falling back to the current browser.",
+                print(f"blowser unavailable ({exc}); falling back to the current browser.",
                       file=sys.stderr)
         if open_browser is not None:
             # The relay must share the Talon session's exit IP, so it uses the
             # same proxy as the HTTP client. Do NOT pass locale= (see
-            # run_browser): it blanks the hCaptcha widget. browser derives
+            # run_blowser): it blanks the hCaptcha widget. blowser derives
             # locale/timezone/UA from the host/proxy exit by itself.
-            print(f"Opening relay in a browser Chrome window: {relay.url}", flush=True)
+            print(f"Opening relay in a blowser Chrome window: {relay.url}", flush=True)
             with open_browser(headless=False, proxy=cfg.proxy or None, profile="temp",
                               window=(1280, 900)) as b:
                 b.goto(relay.url, wait_until="domcontentloaded", timeout=90.0)
@@ -912,12 +906,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--timeout", type=int, default=None, help="wait seconds (default: prompt)")
     p.add_argument("--headless", action="store_true",
                    help="with the direct register mode: headless (not recommended)")
-    p.add_argument("--browser", action="store_true",
-                   help="drive the Epic register page in browser instead of the relay")
+    p.add_argument("--blowser", action="store_true",
+                   help="drive the Epic register page in blowser instead of the relay")
     p.add_argument("--system-browser", action="store_true",
-                   help="open the relay in your current browser instead of browser")
+                   help="open the relay in your current browser instead of blowser")
     p.add_argument("--manual", action="store_true",
-                   help="mode 4: drive the real register page in browser, solve by hand, "
+                   help="mode 4: drive the real register page in blowser, solve by hand, "
                         "then CLOSE the browser and finish over HTTP (verify/purchase/webhook)")
     p.add_argument("--manual-browser", action="store_true",
                    help="mode 5: like mode 4 but the browser also enters the verification "
@@ -932,7 +926,7 @@ def main(argv: list[str] | None = None) -> int:
                  proxy_default)
     if proxy.lower() == "none":
         proxy = ""
-    if args.browser:
+    if args.blowser:
         mode = "3"
     elif args.system_browser:
         mode = "2"
@@ -941,9 +935,9 @@ def main(argv: list[str] | None = None) -> int:
     elif args.manual_browser:
         mode = "5"
     else:
-        mode = _ask("Mode: 1=Relay in a browser Chrome (recommended), "
+        mode = _ask("Mode: 1=Relay in a blowser Chrome (recommended), "
                     "2=Relay in your current browser, "
-                    "3=Direct Epic page token capture (browser), "
+                    "3=Direct Epic page token capture (blowser), "
                     "4=Manual solve in browser, then HTTP verify/purchase/webhook, "
                     "5=Manual all-browser (saved variant)", "4")
         if mode not in ("1", "2", "3", "4", "5"):
@@ -962,7 +956,7 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: timeout must be a number")
         return 2
     headless = args.headless or (mode == "3" and
-                                 _ask("browser headless? y/n", "n").lower() == "y")
+                                 _ask("blowser headless? y/n", "n").lower() == "y")
     if mode == "4":
         from manual_register import run_manual
         return run_manual(proxy, manual_domain or "auto", timeout)
@@ -972,7 +966,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from types import SimpleNamespace
     opts = SimpleNamespace(out=out, timeout=timeout, headless=headless,
-                           browser=mode == "3", system_browser=mode == "2")
+                           blowser=mode == "3", system_browser=mode == "2")
 
     capture_proxy = proxy
     if mode == "2" and proxy:
@@ -987,7 +981,7 @@ def main(argv: list[str] | None = None) -> int:
     client = gen.EpicClient(cfg)
     try:
         client.bootstrap()
-        return run_browser(opts, cfg, client) if opts.browser else run_relay(opts, cfg, client)
+        return run_blowser(opts, cfg, client) if opts.blowser else run_relay(opts, cfg, client)
     except gen.EpicError as exc:
         message = str(exc)
         if _cf_blocked(message):

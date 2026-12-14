@@ -3,28 +3,26 @@
 
 NoneCap's free tier grants 100 credits per exit IP and a solve costs 10, so
 one IP lasts ~9-10 solves. Once the API-key credits are exhausted
-(capture_captcha signals it), this pool hands out a fresh URnetwork proxy
-every PROXY_MAX_USES accounts, so each new IP starts with a full free quota.
+(capture_captcha signals it), this pool keeps up to ``target_count`` proxies
+alive (default: one per parallel account worker), handing each account the
+least-used one. A proxy is retired after PROXY_MAX_USES accounts or when a
+worker reports a network failure, and replaced with a fresh URnetwork proxy.
 
 Where fresh proxies come from (first that works wins):
 
-1. the ur.io Cloudflare Worker (``URGEN_WORKER_URL`` + ``URGEN_WORKER_SECRET``)
-   - it owns the URnetwork account registry, so its calls run from
-     Cloudflare's addresses instead of the rate-limited Space IP;
-   - a proxy is only accepted after an exit-IP check through it, and only if
-     that IP has not been used before (a proxy may keep the edge IP);
-   - when no known proxy is usable it reissues that account's proxy or creates
-     ONE new account via /create. This Worker is a dedicated instance that
-     only manages accounts it created itself, so production proxies are never
-     touched.
+1. the promo-proxy-api Cloudflare Worker (``URGEN_WORKER_URL`` +
+   ``URGEN_WORKER_SECRET``) - it owns its own URnetwork account registry, so
+   its calls run from Cloudflare's addresses instead of the rate-limited
+   Space IP. A proxy is only accepted after an exit-IP check through it, and
+   only if that IP has not been used before (a proxy may keep the edge IP).
+   It reissues only accounts it created itself.
 2. local generation via ``urgen/create.py`` (the vendored ur.io acc gen).
    URnetwork rate-limits account creation from shared datacenter IPs
    ("Too many accounts have been created recently from your network
    address"), so this is a last resort.
 
-The pool also rotates on network trouble (429, Cloudflare IP blocks, dead or
-slow proxy exits): code paths report a failure and the next account - or the
-same account, via fresh_proxy() - gets a new exit IP.
+Failures are reported by the account flow (429, Cloudflare blocks, dead or
+slow exits) and retire that worker's proxy immediately.
 """
 from __future__ import annotations
 
@@ -68,7 +66,7 @@ def _short(proxy: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# ur.io Worker (Cloudflare) - account registry + proxy reissue
+# promo-proxy-api Worker (Cloudflare) - account registry + proxy issuing
 # ---------------------------------------------------------------------------
 def _worker_cfg() -> tuple[str, str]:
     return (os.environ.get("URGEN_WORKER_URL", "").strip(),
@@ -95,7 +93,7 @@ def _worker_post(path: str, payload: dict | None = None,
 
 
 def worker_accounts() -> list[dict]:
-    """Accounts known to the ur.io Worker (each carries its current proxy)."""
+    """Accounts known to the Worker (each carries its current proxy)."""
     try:
         return _worker_post("/accounts").get("accounts") or []
     except Exception as exc:  # noqa: BLE001 - worker is best-effort
@@ -104,11 +102,7 @@ def worker_accounts() -> list[dict]:
 
 
 def worker_reissue(sid: str) -> str:
-    """Ask the Worker to issue a new proxy for one of ITS accounts.
-
-    Safe on the dedicated promo-proxy-api Worker: it only owns the accounts it
-    created itself, so nothing in the production ur.io registry is rotated.
-    """
+    """Ask the Worker to issue a new proxy for one of ITS accounts."""
     try:
         data = _worker_post("/reissue", {"sid": sid}, timeout=180.0)
     except Exception as exc:  # noqa: BLE001 - worker is best-effort
@@ -125,9 +119,8 @@ def worker_create(timeout: float = 900.0) -> str:
     """Ask the Worker to create a new account; returns its proxy URL.
 
     /create is asynchronous: the Worker runs the job in a Durable Object
-    (waiting for the verification mail) and posts a Discord card when done.
-    We never call /reissue - it rotates (and can break) proxies of existing
-    accounts - and just poll /accounts for the new registration instead.
+    (waiting for the verification mail) and registers the account when done.
+    Poll /accounts for the new registration.
     """
     before = {str(a.get("sid")) for a in worker_accounts()}
     try:
@@ -173,7 +166,7 @@ def proxy_exit_ip(proxy: str, timeout: float = 25.0) -> str:
 # Local generation (urgen/create.py subprocess)
 # ---------------------------------------------------------------------------
 def generate_local_proxy(outbound: list[str] | None = None,
-                   timeout: float = 300.0) -> str:
+                         timeout: float = 300.0) -> str:
     """Run urgen/create.py (URnetwork acc gen) and return the HTTPS proxy URL.
 
     `outbound` proxies are written to urgen/proxies.txt and used for the
@@ -205,26 +198,34 @@ def generate_local_proxy(outbound: list[str] | None = None,
 
 
 class ProxyPool:
-    """Per-account proxy source; rotates IP on credit exhaustion or failures."""
+    """Per-account proxy source; rotates IP on credit exhaustion or failures.
+
+    In API-key mode every account gets ``base_proxy``. In free-tier mode up to
+    ``target_count`` proxies are kept alive with per-IP use counters.
+    """
 
     def __init__(self, base_proxy: str, max_uses: int | None = None,
-                 state_file: Path | None = None) -> None:
+                 state_file: Path | None = None, target_count: int | None = None) -> None:
         self.base = base_proxy
         self.max_uses = max(1, max_uses or int(os.environ.get("PROXY_MAX_USES", "9") or 9))
+        self.target_count = max(1, target_count or int(os.environ.get("PROXY_POOL_SIZE", "3") or 3))
         self.state_file = state_file if state_file is not None else STATE_FILE
         self._lock = threading.Lock()
+        self._local = threading.local()
         self.rotate_pending = False
         state = self._load()
-        self.current = state.get("current") or base_proxy
-        self.uses = int(state.get("uses") or 0)
         self.serial = int(state.get("serial") or 0)
+        self.key_proxy = state.get("key_proxy") or base_proxy
+        self.leases: list[dict] = [
+            {"url": str(p.get("url")), "uses": int(p.get("uses") or 0)}
+            for p in (state.get("proxies") or []) if p.get("url")]
         self.used_ips = [str(x) for x in (state.get("used_ips") or []) if x]
         self.account_uses = {str(k): int(v) for k, v in
                              (state.get("account_uses") or {}).items()}
         # Recently issued proxies, newest first: used as outbound connections
         # while generating the next one locally.
         self.known = [p for p in (state.get("known") or []) if p]
-        for p in (self.current, base_proxy):
+        for p in [self.base] + [lease["url"] for lease in self.leases]:
             if p and p not in self.known:
                 self.known.append(p)
         self.known = self.known[:5]
@@ -240,29 +241,43 @@ class ProxyPool:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.state_file.with_suffix(".json.tmp")
             tmp.write_text(json.dumps({
-                "current": self.current, "uses": self.uses, "serial": self.serial,
-                "known": self.known, "used_ips": self.used_ips[:50],
+                "serial": self.serial,
+                "key_proxy": self.key_proxy,
+                "proxies": self.leases,
+                "known": self.known,
+                "used_ips": self.used_ips[:50],
                 "account_uses": self.account_uses,
             }))
             os.replace(tmp, self.state_file)
         except Exception:  # noqa: BLE001 - persistence is best-effort
             pass
 
+    # -- failure reporting ------------------------------------------------
     def request_rotation(self, reason: str = "") -> None:
-        """Use a fresh IP for the next acquire (e.g. after 429 / CF block)."""
+        """Retire this worker's current proxy (429 / CF block / dead exit)."""
         with self._lock:
             self.rotate_pending = True
+            url = getattr(self._local, "lease", "")
+            for lease in self.leases:
+                if lease["url"] == url:
+                    lease["uses"] = self.max_uses
+            self._save()
         if reason:
             print(f"proxy rotation requested ({reason})", flush=True)
 
     def rotate_now(self, reason: str = "") -> str:
-        """Generate a new proxy immediately; returns it ('' when it failed)."""
+        """Generate a fresh proxy immediately; returns it ('' when it failed)."""
         with self._lock:
             self.rotate_pending = False
             self.serial = capture_captcha.nonecap_rotate_serial()
-            return self._rotate_locked(reason)
+            fresh = self._new_proxy_locked(reason)
+            if fresh:
+                self.leases.append({"url": fresh, "uses": 1})
+                self._local.lease = fresh
+                self._save()
+            return fresh
 
-    # -- rotation backends -------------------------------------------------
+    # -- proxy generation -------------------------------------------------
     def _accept_worker_proxy(self, proxy: str) -> str:
         """Return `proxy` when it works and its exit IP has not been used yet."""
         ip = proxy_exit_ip(proxy, timeout=12)
@@ -279,7 +294,6 @@ class ProxyPool:
     def _renew_via_worker(self) -> str:
         if not worker_configured():
             return ""
-        # 1) Try proxies the Worker already knows, least-used account first.
         accounts = worker_accounts()
         accounts.sort(key=lambda a: self.account_uses.get(str(a.get("sid")), 0))
         for acct in accounts[:2]:
@@ -289,13 +303,11 @@ class ProxyPool:
             proxy = str((acct.get("proxy") or {}).get("https_proxy_url") or "")
             ok = self._accept_worker_proxy(proxy) if proxy else ""
             if not ok:
-                # Safe here: this Worker only manages accounts it created.
-                proxy = worker_reissue(sid)
+                proxy = worker_reissue(sid)  # safe: this Worker owns the account
                 ok = self._accept_worker_proxy(proxy) if proxy else ""
             if ok:
                 self.account_uses[sid] = self.account_uses.get(sid, 0) + 1
                 return ok
-        # 2) Nothing usable: create one new account and wait for its proxy.
         proxy = worker_create()
         return self._accept_worker_proxy(proxy) if proxy else ""
 
@@ -307,7 +319,6 @@ class ProxyPool:
             if not outbound:
                 print(f"proxy rotation failed: {str(exc)[:200]}", flush=True)
                 return ""
-            # The outbound proxy itself may be the broken part: retry direct.
             print(f"proxy generation via {len(outbound)} existing proxy(ies) failed: "
                   f"{str(exc)[:180]}; retrying direct", flush=True)
             try:
@@ -316,36 +327,43 @@ class ProxyPool:
                 print(f"proxy rotation failed: {str(exc2)[:200]}", flush=True)
                 return ""
 
-    def _rotate_locked(self, reason: str) -> str:
+    def _new_proxy_locked(self, reason: str) -> str:
         fresh = self._renew_via_worker() or self._generate_local()
-        if not fresh:
-            return ""
-        print(f"proxy rotated: {_short(fresh)}"
-              f"{(' (' + reason + ')') if reason else ''}", flush=True)
-        self.current = fresh
-        self.uses = 0
-        self.known = [fresh] + [p for p in self.known if p != fresh][:4]
-        self._save()
+        if fresh:
+            print(f"proxy rotated: {_short(fresh)}"
+                  f"{(' (' + reason + ')') if reason else ''}", flush=True)
+            self.known = [fresh] + [p for p in self.known if p != fresh][:4]
         return fresh
 
+    # -- per-account lease ------------------------------------------------
     def acquire(self) -> str:
-        """Proxy for the next account (fresh IP after max_uses / on failures)."""
+        """Proxy for the next account (one lease per parallel worker)."""
         with self._lock:
-            serial = capture_captcha.nonecap_rotate_serial()
-            free = capture_captcha.nonecap_free_tier_active()
-            reason = ""
-            if self.rotate_pending:
-                reason = "network/captcha failure"
-                self.rotate_pending = False
-            if free and (self.serial != serial or self.uses >= self.max_uses):
-                reason = reason or "NoneCap free credits used up"
-                self.serial = serial
-            if reason:
-                self._rotate_locked(reason)
-            if free:
-                self.uses += 1
-                self._save()
-            return self.current
+            if not capture_captcha.nonecap_free_tier_active():
+                # API-key mode: one proxy; rotate only after a reported failure.
+                if self.rotate_pending:
+                    self.rotate_pending = False
+                    fresh = self._new_proxy_locked("network failure")
+                    if fresh:
+                        self.key_proxy = fresh
+                        self._save()
+                self._local.lease = self.key_proxy
+                return self.key_proxy
+            self.serial = capture_captcha.nonecap_rotate_serial()
+            self.leases = [p for p in self.leases if p["uses"] < self.max_uses]
+            # Top up slowly: at most one new proxy per acquire keeps workers
+            # moving, and 3 workers fill the pool within a few accounts.
+            if len(self.leases) < self.target_count:
+                fresh = self._new_proxy_locked("free-tier pool")
+                if fresh:
+                    self.leases.append({"url": fresh, "uses": 0})
+            if not self.leases:
+                return self.base  # rotation unavailable: keep the old proxy
+            lease = min(self.leases, key=lambda p: (p["uses"], p["url"]))
+            lease["uses"] += 1
+            self._local.lease = lease["url"]
+            self._save()
+            return lease["url"]
 
 
 # ---------------------------------------------------------------------------
