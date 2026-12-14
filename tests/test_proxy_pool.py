@@ -190,13 +190,23 @@ class ProxyPoolTest(unittest.TestCase):
         self.assertNotEqual(before, fresh)
         self.assertIn("proxy.example.com", fresh)
 
-    def test_exhaustion_is_signalled_once(self):
+    def test_credential_cycles_key_free_key(self):
         capture_captcha._NONECAP_EXHAUSTED = False
         capture_captcha._NONECAP_ROTATE_SERIAL = 0
-        capture_captcha.advance_nonecap_key("test")
-        serial = capture_captcha._NONECAP_ROTATE_SERIAL
+        capture_captcha.advance_nonecap_key("test")      # key -> free tier
         self.assertTrue(capture_captcha._NONECAP_EXHAUSTED)
-        self.assertFalse(capture_captcha.advance_nonecap_key("test again"))
+        serial = capture_captcha._NONECAP_ROTATE_SERIAL
+        capture_captcha.advance_nonecap_key("test again")  # free -> key again
+        self.assertFalse(capture_captcha._NONECAP_EXHAUSTED)
+        self.assertGreater(capture_captcha._NONECAP_ROTATE_SERIAL, serial)
+
+    def test_stale_worker_does_not_advance_twice(self):
+        capture_captcha._NONECAP_EXHAUSTED = False
+        capture_captcha._NONECAP_ROTATE_SERIAL = 0
+        stale = capture_captcha.nonecap_rotate_serial()
+        capture_captcha.advance_nonecap_key("worker A")
+        serial = capture_captcha._NONECAP_ROTATE_SERIAL
+        capture_captcha.advance_nonecap_key("worker B", expected_serial=stale)
         self.assertEqual(capture_captcha._NONECAP_ROTATE_SERIAL, serial)
 
 

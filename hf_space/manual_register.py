@@ -2,7 +2,7 @@
 """Mode 4: manual solve in a real browser, then pure-HTTP continuation.
 
 Flow:
-  1. browser opens the genuine Epic register page (installed Chrome). We fill
+  1. blowser opens the genuine Epic register page (installed Chrome). We fill
      DOB -> email -> details and auto-press Continue to bring up the hCaptcha
      widget/popup. A HUMAN solves the popup in that window.
   2. The browser submits itself (its own Talon wrapper) until Epic shows the
@@ -31,9 +31,9 @@ from pathlib import Path
 
 import gen
 import proxy_pool
-from capture_captcha import (FIT_CHALLENGE_JS, _HCAP_JS, _fill_display_name, _load_browser,
+from capture_captcha import (FIT_CHALLENGE_JS, _HCAP_JS, _fill_display_name, _load_blowser,
                              _nonecap_args, _nonecap_executable, advance_nonecap_key,
-                             nonecap_key_index)
+                             nonecap_rotate_serial)
 
 LOGS = Path("logs")
 DATA = Path("data")  # runtime results; gitignored
@@ -295,7 +295,6 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
         print(">>> When done, press Enter in this terminal (auto-detection also works).", flush=True)
     start = time.monotonic()
     deadline = start + timeout
-    start_key_index = nonecap_key_index()
     zoomed = False
     saw_popup = False
     init_resets = 0
@@ -408,11 +407,6 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
             return "next-step"
         b.wait(1.5)
     print(f"[hcaptcha] timeout diagnostics: {hcaptcha_diag(b)}", flush=True)
-    if auto:
-        # A full timeout with the solver extension loaded usually means its
-        # API key is out of credits or rejected: use the fallback key on the
-        # next browser launch (unless a parallel worker already advanced it).
-        advance_nonecap_key("hCaptcha timeout", expected_index=start_key_index)
     return "timeout"
 
 
@@ -514,7 +508,7 @@ def browser_store_claim(client: "gen.EpicClient", cfg: "gen.Config", actions: li
     API calls from the PDP page origin with the browser's own fingerprint
     and the injected SSO session cookies sidesteps the transfer problem.
     """
-    open_browser = _load_browser()
+    open_browser = _load_blowser()
     ext_args = _nonecap_args()
     if hasattr(os, "geteuid") and os.geteuid() == 0 and "--no-sandbox" not in ext_args:
         ext_args = [*ext_args, "--no-sandbox"]
@@ -840,9 +834,9 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
     print(f"mailbox: {gen.mask_email(ident['email'])} (domain={domain or 'random'})", flush=True)
 
     try:
-        open_browser = _load_browser()
+        open_browser = _load_blowser()
     except ImportError as exc:
-        print(f"ERROR: browser not importable: {exc}", file=sys.stderr)
+        print(f"ERROR: blowser not importable: {exc}", file=sys.stderr)
         return 2
 
     client = gen.EpicClient(cfg)  # only for the register URL; no bootstrap/HTTP here
@@ -851,7 +845,7 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
     browser_cookies: list = []
     browser_ua = ""
     browser_hints: dict | None = None
-    # NOTE: never pass locale= to browser (blanks hCaptcha iframes; see capture_captcha).
+    # NOTE: never pass locale= to blowser (blanks hCaptcha iframes; see capture_captcha).
     ext_args = _nonecap_args()
     ext_browser = _nonecap_executable() if ext_args else None
     launch_kwargs: dict = {"headless": False, "proxy": proxy or None, "profile": "temp",
@@ -944,6 +938,7 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
         shot(b, "manual4_challenge.png")
 
         state = ""
+        cred_serial = nonecap_rotate_serial()
         # Unattended Space with no solver extension and no TTY: waiting for a
         # human is pointless, so try once with a short grace instead of
         # 4 × CAPTCHA_WAIT.
@@ -963,8 +958,8 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
                 # Unattended: one stuck challenge must not kill the account.
                 # Reset the widget, resubmit for a fresh challenge, and wait
                 # again (the attempt loop bounds the total effort).
-                print(f"hCaptcha timed out (attempt {_attempt + 1}/4) — resetting "
-                      "widget and retrying with a fresh challenge", flush=True)
+                print(f"hCaptcha timed out (attempt {_attempt + 1}/{captcha_attempts}) "
+                      "— resetting widget and retrying with a fresh challenge", flush=True)
                 shot(b, f"manual4_timeout_retry{_attempt + 1}.png")
                 if reset_hcaptcha(b):
                     b.wait(2.0)
@@ -1017,6 +1012,12 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
                 b.wait(1.5)
         if state == "timeout":
             shot(b, "manual4_timeout.png")
+            if ext_args:
+                # One credential/proxy change per account (not per attempt):
+                # the next browser launch gets the next NoneCap key or the
+                # free tier, and the next account starts on a fresh exit IP.
+                advance_nonecap_key("hCaptcha timed out", expected_serial=cred_serial)
+                proxy_pool.report_failure("hCaptcha could not be solved")
             print("ERROR: timed out waiting for the manual solve. Screenshot: logs/manual4_timeout.png", file=sys.stderr)
             return 1
         browser_ok = state == "code-step"

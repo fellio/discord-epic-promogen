@@ -197,51 +197,63 @@ def _active_nonecap_key() -> str:
         return keys[min(_NONECAP_KEY_INDEX, len(keys) - 1)]
 
 
-def advance_nonecap_key(reason: str = "", expected_index: int | None = None) -> bool:
-    """Use the next NoneCap key for subsequent browser launches.
+def advance_nonecap_key(reason: str = "", expected_serial: int | None = None) -> bool:
+    """Move to the next NoneCap credential for subsequent browser launches.
 
-    Called when a solve times out (credits exhausted / key rejected). Never
-    wraps: the last key stays active. Returns True if a fallback was picked.
-    When no key is left, marks the free per-IP tier as active once.
+    Cycles: key #1 -> #2 -> ... -> free per-IP tier -> key #1 -> ...
+    We cannot read the extension's real credit balance, so a solve timeout is
+    the only signal; cycling (instead of latching on "exhausted" forever)
+    means a false positive or a topped-up key recovers on the next account.
+    Returns True when a key is active afterwards.
 
-    `expected_index` guards against parallel workers all reacting to the same
-    failure: if another worker already advanced the key since this solve
+    `expected_serial` guards against parallel workers all reacting to the same
+    failure: if another worker already changed the credential since this solve
     started, this call does nothing.
     """
     global _NONECAP_KEY_INDEX, _NONECAP_EXHAUSTED, _NONECAP_ROTATE_SERIAL
     keys = _nonecap_keys()
     with _NONECAP_KEY_LOCK:
-        if expected_index is not None and expected_index != _NONECAP_KEY_INDEX:
-            return False
-        if _NONECAP_KEY_INDEX < len(keys) - 1:
-            _NONECAP_KEY_INDEX += 1
-            index = _NONECAP_KEY_INDEX
-            switched = True
-        else:
-            if _NONECAP_EXHAUSTED:
-                return False  # already signalled; don't spam / bump again
-            switched = False
-            index = 0
+        if expected_serial is not None and expected_serial != _NONECAP_ROTATE_SERIAL:
+            return not _NONECAP_EXHAUSTED
+        if not keys:
             _NONECAP_EXHAUSTED = True
             _NONECAP_ROTATE_SERIAL += 1
-    if switched:
-        print(f"NoneCap: switching to fallback API key #{index + 1}"
-              f"{(' (' + reason + ')') if reason else ''} for the next launch", flush=True)
-    else:
-        print("NoneCap: no API-key credits left; the next account rotates to a "
-              "fresh proxy IP (100 free credits per IP)", flush=True)
-    return switched
+            message = "NoneCap: no API key configured; using the per-IP free tier"
+            active = False
+        elif _NONECAP_EXHAUSTED:
+            # Free tier failed too: go back to the first key (its balance may
+            # have been topped up, or the timeout was not a credit problem).
+            _NONECAP_EXHAUSTED = False
+            _NONECAP_KEY_INDEX = 0
+            _NONECAP_ROTATE_SERIAL += 1
+            message = ("NoneCap: free tier still failing; retrying API key #1"
+                       f"{(' (' + reason + ')') if reason else ''}")
+            active = True
+        elif _NONECAP_KEY_INDEX < len(keys) - 1:
+            _NONECAP_KEY_INDEX += 1
+            _NONECAP_ROTATE_SERIAL += 1
+            message = (f"NoneCap: switching to fallback API key #{_NONECAP_KEY_INDEX + 1}"
+                       f"{(' (' + reason + ')') if reason else ''}")
+            active = True
+        else:
+            _NONECAP_EXHAUSTED = True
+            _NONECAP_ROTATE_SERIAL += 1
+            message = ("NoneCap: API-key credits unavailable; using the per-IP "
+                       "free tier (rotate IP, 100 free credits per IP)")
+            active = False
+    print(message, flush=True)
+    return active
 
 
 def nonecap_free_tier_active() -> bool:
-    """True once the API-key credits are exhausted (per-IP free tier in use)."""
+    """True while the per-IP free tier is the active credential."""
     return _NONECAP_EXHAUSTED
 
 
-def nonecap_key_index() -> int:
-    """Current index into the configured NoneCap key list."""
+def nonecap_rotate_serial() -> int:
+    """Changes whenever the active NoneCap credential changes."""
     with _NONECAP_KEY_LOCK:
-        return _NONECAP_KEY_INDEX
+        return _NONECAP_ROTATE_SERIAL
 
 def _apply_nonecap_provision(ext_dir: Path) -> None:
     """Write provision.json so the extension starts with our API key.
