@@ -324,6 +324,14 @@ def _apply_nonecap_provision(ext_dir: Path) -> None:
             print(f"warning: could not write NoneCap provision.json: {exc}", file=sys.stderr)
 
 
+def nonecap_ext_dir() -> Path:
+    """Extension directory actually loaded (EPIC_NONECAP_EXT override or bundled)."""
+    override = os.environ.get("EPIC_NONECAP_EXT", "").strip()
+    if override and override.lower() not in ("0", "off", "none", "false"):
+        return Path(override).expanduser()
+    return NONECAP_EXT_DIR
+
+
 def _nonecap_args() -> list[str]:
     """Chrome flags that load the bundled NoneCap solver extension.
 

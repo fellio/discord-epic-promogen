@@ -30,10 +30,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import gen
+import nonecap_status
 import proxy_pool
 from capture_captcha import (FIT_CHALLENGE_JS, _HCAP_JS, _fill_display_name, _load_blowser,
                              _nonecap_args, _nonecap_executable, advance_nonecap_key,
-                             nonecap_rotate_serial)
+                             nonecap_ext_dir, nonecap_rotate_serial)
 
 LOGS = Path("logs")
 DATA = Path("data")  # runtime results; gitignored
@@ -264,7 +265,9 @@ def hcaptcha_diag(b) -> dict:
     return diag
 
 
-def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
+def wait_for_solve(b, timeout: int, auto: bool = False,
+                   nonecap_dir: Path | None = None,
+                   cred_serial: int | None = None) -> str:
     """Wait for the solve. Returns 'solved' | 'code-step' | 'next-step' | 'timeout'.
 
     The hCaptcha widget usually never appears (the register POST goes straight
@@ -367,6 +370,19 @@ def wait_for_solve(b, timeout: int, auto: bool = False) -> str:
                   f"token_len={diag.get('token_len')} ncPage={diag.get('ncPage')} "
                   f"ncDom={diag.get('ncDom')} title={str(diag.get('title'))[:60]!r} "
                   f"frames={[(f.get('w'), f.get('h')) for f in diag.get('frames', [])]}", flush=True)
+            if nonecap_dir is not None:
+                # Ask the extension itself instead of guessing from the timeout.
+                nc = nonecap_status.probe(b, nonecap_dir)
+                adv = nonecap_status.advice(nc)
+                if adv["fatal"]:
+                    print(f"[hcaptcha] NoneCap cannot solve: {adv['reason']}", flush=True)
+                    if adv["advance_key"]:
+                        advance_nonecap_key(adv["reason"], expected_serial=cred_serial)
+                    if adv["rotate_proxy"]:
+                        proxy_pool.report_failure(adv["reason"])
+                    return "nocredits"
+                if adv["rotate_proxy"]:
+                    proxy_pool.report_failure(adv["reason"])
         # First reset after 45s, later ones every 60s (some image/drag
         # challenges legitimately need longer; don't interrupt mid-solve).
         reset_gap = 45.0 if last_reset_at == start else 60.0
@@ -853,6 +869,26 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
     if ext_browser:
         launch_kwargs["executable"] = ext_browser
     with open_browser(**launch_kwargs) as b:
+        # Pre-flight: ask the extension itself whether it can solve here
+        # (no key registered / out of free solves / dead key). Saves the whole
+        # register + 5-minute captcha cycle on a hopeless exit IP.
+        nonecap_dir = nonecap_ext_dir() if ext_args else None
+        if nonecap_dir is not None:
+            nc = nonecap_status.probe(b, nonecap_dir)
+            print(f"nonecap status: { {k: nc.get(k) for k in ('ok','registered','keyKind','freeRemaining','creditsBalance','registerFailure','error')} }",
+                  flush=True)
+            adv = nonecap_status.advice(nc)
+            if adv["fatal"]:
+                print(f"ERROR: {adv['reason']} - rotating before registering",
+                      file=sys.stderr, flush=True)
+                if adv["advance_key"]:
+                    advance_nonecap_key(adv["reason"])
+                if adv["rotate_proxy"]:
+                    proxy_pool.report_failure(adv["reason"])
+                return 3
+            if adv["rotate_proxy"]:
+                gen.log(f"{adv['reason']}; rotating the proxy for the next account")
+                proxy_pool.report_failure(adv["reason"])
         # The rotating proxy can hand the browser a dead/slow exit: goto then
         # fails with net::ERR_TIMED_OUT before the page exists at all. Retry
         # the navigation in the same browser (fresh connection = fresh exit)
@@ -949,7 +985,14 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
             print("warning: no hCaptcha solver extension and no TTY; "
                   "single captcha attempt with a short wait", file=sys.stderr, flush=True)
         for _attempt in range(captcha_attempts):
-            state = wait_for_solve(b, wait_s, auto=bool(ext_args))
+            state = wait_for_solve(b, wait_s, auto=bool(ext_args),
+                                   nonecap_dir=nonecap_dir, cred_serial=cred_serial)
+            if state == "nocredits":
+                # NoneCap itself reported no usable credit/free quota; the
+                # credential and proxy were already rotated inside.
+                print("hCaptcha blocked (NoneCap has no usable credits or free solves "
+                      "on this exit) - aborting account", file=sys.stderr, flush=True)
+                return 1
             if state == "next-step":
                 click_submit(b)
                 b.wait(2.0)
