@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -20,8 +21,10 @@ class ProxyPoolTest(unittest.TestCase):
         capture_captcha._NONECAP_EXHAUSTED = False
         capture_captcha._NONECAP_ROTATE_SERIAL = 0
         self._saved_env = {k: os.environ.get(k) for k in
-                           ("NONECAP_USER_KEY", "NONECAP_FALLBACK_KEYS")}
+                           ("NONECAP_USER_KEY", "NONECAP_API_KEY",
+                            "NONECAP_FALLBACK_KEYS")}
         os.environ["NONECAP_USER_KEY"] = "nc_live_primary"
+        os.environ.pop("NONECAP_API_KEY", None)
         os.environ.pop("NONECAP_FALLBACK_KEYS", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.calls: list[int] = []
@@ -29,9 +32,25 @@ class ProxyPoolTest(unittest.TestCase):
         proxy_pool.generate_local_proxy = (
             lambda outbound=None, timeout=300: self.calls.append(1)
             or f"https://tok{len(self.calls)}.proxy.example.com:7199")
+        # Exit-IP checks inside the pool must not hit the network in tests.
+        self._exit = proxy_pool.proxy_exit_ip
+        self._exit_calls = 0
+
+        def _fake_exit(proxy, timeout=25.0):
+            self._exit_calls += 1
+            return f"10.0.0.{self._exit_calls}"
+
+        proxy_pool.proxy_exit_ip = _fake_exit
+        self._worker_state = (proxy_pool._WORKER_BLOCKED_UNTIL,
+                              proxy_pool._WORKER_REJECTS)
+        proxy_pool._WORKER_BLOCKED_UNTIL = 0.0
+        proxy_pool._WORKER_REJECTS = 0
 
     def tearDown(self):
         proxy_pool.generate_local_proxy = self._gen
+        proxy_pool.proxy_exit_ip = self._exit
+        (proxy_pool._WORKER_BLOCKED_UNTIL,
+         proxy_pool._WORKER_REJECTS) = self._worker_state
         (capture_captcha._NONECAP_EXHAUSTED,
          capture_captcha._NONECAP_ROTATE_SERIAL,
          capture_captcha._NONECAP_FREE_FAILURES,
@@ -214,6 +233,58 @@ class ProxyPoolTest(unittest.TestCase):
         serial = capture_captcha._NONECAP_ROTATE_SERIAL
         capture_captcha.advance_nonecap_key("worker B", expected_serial=stale)
         self.assertEqual(capture_captcha._NONECAP_ROTATE_SERIAL, serial)
+
+    def test_local_generation_discards_proxy_that_does_not_tunnel(self):
+        capture_captcha._NONECAP_EXHAUSTED = True
+        proxy_pool.proxy_exit_ip = lambda proxy, timeout=25.0: ""
+        pool = self._pool()
+        got = pool.acquire()
+        # The dead proxy must not be leased; the pool falls back to the base.
+        self.assertEqual(got, "https://base.proxy.example.com:7119")
+        self.assertEqual(len(self.calls), 1)
+        self.assertNotIn("tok1", " ".join(p["url"] for p in pool.leases))
+
+    def test_rotate_now_respects_generation_backoff(self):
+        pool = self._pool()
+        pool._gen_next_try = time.monotonic() + 300
+        self.assertEqual(pool.rotate_now("test"), "")
+        self.assertEqual(self.calls, [])
+
+    def test_worker_attempts_spread_across_accounts(self):
+        capture_captcha._NONECAP_EXHAUSTED = True
+        os.environ["URGEN_WORKER_URL"] = "https://worker.example"
+        os.environ["URGEN_WORKER_SECRET"] = "secret"
+        saved = (proxy_pool.worker_accounts, proxy_pool.worker_create,
+                 proxy_pool.worker_reissue)
+        try:
+            proxy_pool.worker_accounts = lambda: [
+                {"sid": "s1", "proxy": {"https_proxy_url": "https://p1.example:1"}},
+                {"sid": "s2", "proxy": {"https_proxy_url": "https://p2.example:2"}}]
+            proxy_pool.proxy_exit_ip = lambda proxy, timeout=25: ""
+            proxy_pool.worker_create = lambda timeout=900: ""
+            proxy_pool.worker_reissue = lambda sid: ""
+            pool = self._pool()
+            pool.acquire()
+        finally:
+            (proxy_pool.worker_accounts, proxy_pool.worker_create,
+             proxy_pool.worker_reissue) = saved
+            del os.environ["URGEN_WORKER_URL"]
+            del os.environ["URGEN_WORKER_SECRET"]
+        # Both accounts were tried once (not only the first one repeatedly).
+        self.assertEqual(pool.account_uses, {"s1": 1, "s2": 1})
+
+    def test_no_key_env_stays_on_free_tier(self):
+        os.environ.pop("NONECAP_USER_KEY", None)
+        os.environ.pop("NONECAP_FALLBACK_KEYS", None)
+        capture_captcha._NONECAP_EXHAUSTED = False
+        self.assertTrue(capture_captcha.nonecap_free_tier_active())
+        capture_captcha.advance_nonecap_key("no key")
+        for _ in range(3):
+            capture_captcha.advance_nonecap_key("free tier failed")
+        # Without a key to fall back to, flipping this off would stop the
+        # proxy pool from rotating the rate-limited exit IP.
+        self.assertTrue(capture_captcha.nonecap_free_tier_active())
+        self.assertTrue(capture_captcha._NONECAP_EXHAUSTED)
 
 
 if __name__ == "__main__":

@@ -171,6 +171,12 @@ def reset_hcaptcha(b) -> bool:
 # appears, so waiting is only a backup for when it does.
 NO_WIDGET_GRACE = 20.0
 
+# Chromium network errors that mean the proxy itself is unusable (no tunnel),
+# not the target site: retrying the same browser/proxy can only waste time.
+PROXY_DEAD_HINTS = ("err_proxy_connection_failed", "err_tunnel_connection_failed",
+                    "err_proxy_auth_required", "err_proxy_auth_unavailable",
+                    "err_mandatory_proxy_redirect")
+
 RETRYABLE_HINTS = ("invalid response", "incorrect response", "captcha_invalid",
                    "captcha", " 401", " 403", " 408", " 429", " 500", " 502", " 503",
                    " 504", "timed out", "timeout", "connection", "cloudflare", "sso")
@@ -308,6 +314,9 @@ def wait_for_solve(b, timeout: int, auto: bool = False,
     last_heartbeat = start
     last_reset_at = start
     last_init_reset_at = start
+    last_probe_at = start
+    next_probe = 12.0
+    proxy_reported = False
     while time.monotonic() < deadline:
         p = probe(b)
         if p.get("hasSingle") or (p.get("sixCount") or 0) >= 4 or p.get("inbox"):
@@ -370,19 +379,26 @@ def wait_for_solve(b, timeout: int, auto: bool = False,
                   f"token_len={diag.get('token_len')} ncPage={diag.get('ncPage')} "
                   f"ncDom={diag.get('ncDom')} title={str(diag.get('title'))[:60]!r} "
                   f"frames={[(f.get('w'), f.get('h')) for f in diag.get('frames', [])]}", flush=True)
-            if nonecap_dir is not None:
-                # Ask the extension itself instead of guessing from the timeout.
-                nc = nonecap_status.probe(b, nonecap_dir)
-                adv = nonecap_status.advice(nc)
-                if adv["fatal"]:
-                    print(f"[hcaptcha] NoneCap cannot solve: {adv['reason']}", flush=True)
-                    if adv["advance_key"]:
-                        advance_nonecap_key(adv["reason"], expected_serial=cred_serial)
-                    if adv["rotate_proxy"]:
-                        proxy_pool.report_failure(adv["reason"])
-                    return "nocredits"
+        # Ask the extension for its own state early (and independently of the
+        # widget): with no free quota/registration on this exit IP the account
+        # can never solve, so abort in ~12s instead of 4 x CAPTCHA_WAIT.
+        if nonecap_dir is not None and now - last_probe_at >= next_probe:
+            last_probe_at = now
+            next_probe = 30.0
+            nc = nonecap_status.probe(b, nonecap_dir)
+            adv = nonecap_status.advice(nc)
+            if adv["fatal"]:
+                print(f"[hcaptcha] NoneCap cannot solve: {adv['reason']}", flush=True)
+                if adv["advance_key"]:
+                    advance_nonecap_key(adv["reason"], expected_serial=cred_serial)
                 if adv["rotate_proxy"]:
                     proxy_pool.report_failure(adv["reason"])
+                return "nocredits"
+            if adv["rotate_proxy"] and not proxy_reported:
+                # Near-quota, not fatal: the account may still solve, but the
+                # next account must start on a different exit. Report once.
+                proxy_reported = True
+                proxy_pool.report_failure(adv["reason"])
         # First reset after 45s, later ones every 60s (some image/drag
         # challenges legitimately need longer; don't interrupt mid-solve).
         reset_gap = 45.0 if last_reset_at == start else 60.0
@@ -868,6 +884,9 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
                            "window": (1280, 900), "args": ext_args}
     if ext_browser:
         launch_kwargs["executable"] = ext_browser
+    # Snapshot BEFORE the pre-flight probe: parallel workers that all see the
+    # same dead credential must advance it once, not once per worker.
+    cred_serial = nonecap_rotate_serial()
     with open_browser(**launch_kwargs) as b:
         # Pre-flight: ask the extension itself whether it can solve here
         # (no key registered / out of free solves / dead key). Saves the whole
@@ -882,7 +901,7 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
                 print(f"ERROR: {adv['reason']} - rotating before registering",
                       file=sys.stderr, flush=True)
                 if adv["advance_key"]:
-                    advance_nonecap_key(adv["reason"])
+                    advance_nonecap_key(adv["reason"], expected_serial=cred_serial)
                 if adv["rotate_proxy"]:
                     proxy_pool.report_failure(adv["reason"])
                 return 3
@@ -901,9 +920,20 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
                 loaded = True
                 break
             except Exception as exc:  # noqa: BLE001 - NavigationError / timeout / CF deny
+                text = str(exc).lower()
                 print(f"register page load attempt {load_attempt + 1}/3 failed: "
                       f"{str(exc)[:160]}; retrying", flush=True)
                 shot(b, f"manual4_loadfail_{load_attempt + 1}.png")
+                if any(hint in text for hint in PROXY_DEAD_HINTS):
+                    # Chromium could not open the tunnel through the proxy
+                    # (URnetwork edge with its upstream provider offline).
+                    # Every retry through the same proxy fails identically;
+                    # report and let the caller rotate instead of burning
+                    # 3 x 60s per account.
+                    proxy_pool.report_failure(f"proxy does not tunnel: {str(exc)[:100]}")
+                    print("ERROR: the proxy itself cannot tunnel (CONNECT failed); "
+                          "rotating instead of retrying this exit", file=sys.stderr)
+                    return 2
                 # Diagnose what actually rendered: CF block/challenge page,
                 # redirect to login/error, or a slow page that just needs
                 # more time. Title+URL+first body text pinpoints it.

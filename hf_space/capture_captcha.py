@@ -233,20 +233,32 @@ def advance_nonecap_key(reason: str = "", expected_serial: int | None = None) ->
             message = "NoneCap: no API key configured; using the per-IP free tier"
             active = False
         elif _NONECAP_EXHAUSTED:
-            # Free tier failed too. Retry the free tier on a fresh IP a couple
-            # of times before going back to a key that may still be dead (a
-            # single dead key would otherwise flip-flop forever and waste
-            # half of every account's captcha wait).
-            _NONECAP_FREE_FAILURES += 1
-            if _NONECAP_FREE_FAILURES < 2:
-                return False
-            _NONECAP_FREE_FAILURES = 0
-            _NONECAP_EXHAUSTED = False
-            _NONECAP_KEY_INDEX = 0
-            _NONECAP_ROTATE_SERIAL += 1
-            message = ("NoneCap: free tier still failing; retrying API key #1"
-                       f"{(' (' + reason + ')') if reason else ''}")
-            active = True
+            if not keys:
+                # No key to fall back to: stay on the free tier so the proxy
+                # pool keeps rotating exit IPs. Flipping _NONECAP_EXHAUSTED off
+                # here (the old behaviour) made proxy_pool believe an API key
+                # was active and stop rotating - every later account then
+                # retried the same rate-limited exit forever.
+                _NONECAP_FREE_FAILURES = 0
+                _NONECAP_ROTATE_SERIAL += 1
+                message = ("NoneCap: free tier failed; staying on the free tier "
+                           "(no API key configured)")
+                active = False
+            else:
+                # Free tier failed too. Retry the free tier on a fresh IP a
+                # couple of times before going back to a key that may still be
+                # dead (a single dead key would otherwise flip-flop forever and
+                # waste half of every account's captcha wait).
+                _NONECAP_FREE_FAILURES += 1
+                if _NONECAP_FREE_FAILURES < 2:
+                    return False
+                _NONECAP_FREE_FAILURES = 0
+                _NONECAP_EXHAUSTED = False
+                _NONECAP_KEY_INDEX = 0
+                _NONECAP_ROTATE_SERIAL += 1
+                message = ("NoneCap: free tier still failing; retrying API key #1"
+                           f"{(' (' + reason + ')') if reason else ''}")
+                active = True
         elif _NONECAP_KEY_INDEX < len(keys) - 1:
             _NONECAP_KEY_INDEX += 1
             _NONECAP_ROTATE_SERIAL += 1
@@ -265,8 +277,13 @@ def advance_nonecap_key(reason: str = "", expected_serial: int | None = None) ->
 
 
 def nonecap_free_tier_active() -> bool:
-    """True while the per-IP free tier is the active credential."""
-    return _NONECAP_EXHAUSTED
+    """True while the per-IP free tier is the active credential.
+
+    With no key configured the extension can only ever use the free tier, so
+    the proxy pool must rotate exit IPs even before the first free-tier
+    failure was reported.
+    """
+    return _NONECAP_EXHAUSTED or not _nonecap_keys()
 
 
 def nonecap_rotate_serial() -> int:

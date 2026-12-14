@@ -163,8 +163,13 @@ def worker_create(timeout: float = 900.0) -> str:
     return ""
 
 
-def proxy_exit_ip(proxy: str, timeout: float = 25.0) -> str:
-    """Exit IP seen through `proxy` ('' when the proxy does not work)."""
+def proxy_exit_ip(proxy: str, timeout: float = 12.0) -> str:
+    """Exit IP seen through `proxy` ('' when the proxy does not work).
+
+    URnetwork issues proxies whose upstream provider is offline: the edge
+    completes the CONNECT handshake but no data ever flows. A short timeout is
+    enough to tell those apart from working exits (which answer in 2-6s).
+    """
     try:
         import requests
     except ImportError:  # pragma: no cover - requests is a project dependency
@@ -299,6 +304,16 @@ class ProxyPool:
         """Generate a fresh proxy immediately; returns it ('' when it failed)."""
         with self._lock:
             self.rotate_pending = False
+            if time.monotonic() < self._gen_next_try:
+                # Generation just failed (urgen rate limit / Worker blocked).
+                # Retrying it per account costs a 5-minute subprocess each
+                # time; let the caller keep its current exit until the
+                # backoff expires.
+                wait = self._gen_next_try - time.monotonic()
+                print(f"proxy rotation skipped"
+                      f"{(' (' + reason + ')') if reason else ''}: "
+                      f"retry generation in {wait:.0f}s", flush=True)
+                return ""
         with self._gen_lock:   # never hold self._lock across network I/O
             fresh = self._new_proxy(reason)
         if fresh:
@@ -318,7 +333,7 @@ class ProxyPool:
     def _accept_worker_proxy(self, proxy: str) -> str:
         """Return `proxy` when it works and its exit IP has not been used yet."""
         global _WORKER_BLOCKED_UNTIL, _WORKER_REJECTS
-        ip = proxy_exit_ip(proxy, timeout=20)
+        ip = proxy_exit_ip(proxy, timeout=12)
         with self._lock:   # _save() iterates these from other threads
             fresh_ip = bool(ip) and ip not in self.used_ips
             if fresh_ip:
@@ -347,26 +362,50 @@ class ProxyPool:
             return ""
         accounts = worker_accounts()
         accounts.sort(key=lambda a: self.account_uses.get(str(a.get("sid")), 0))
-        for acct in accounts[:2]:
+        # Count the ATTEMPT, not only the acceptance: otherwise the two
+        # least-used accounts are checked (and reissued) on every rotation
+        # while the remaining known-good proxies are never examined.
+        for acct in accounts[:4]:
             sid = str(acct.get("sid") or "")
             if not sid:
                 continue
+            with self._lock:
+                self.account_uses[sid] = self.account_uses.get(sid, 0) + 1
             proxy = str((acct.get("proxy") or {}).get("https_proxy_url") or "")
             ok = self._accept_worker_proxy(proxy) if proxy else ""
             if not ok:
                 proxy = worker_reissue(sid)  # safe: this Worker owns the account
                 ok = self._accept_worker_proxy(proxy) if proxy else ""
             if ok:
-                with self._lock:
-                    self.account_uses[sid] = self.account_uses.get(sid, 0) + 1
                 return ok
+        if not worker_configured():
+            return ""   # the rejections above just tripped the backoff
         proxy = worker_create(timeout=300)
         return self._accept_worker_proxy(proxy) if proxy else ""
+
+    def _accept_local_proxy(self, proxy: str) -> str:
+        """Return `proxy` when it tunnels to a not-yet-used exit IP."""
+        ip = proxy_exit_ip(proxy)
+        if ip:
+            with self._lock:
+                if ip not in self.used_ips:
+                    self.used_ips = ([ip] + [x for x in self.used_ips if x != ip])[:50]
+                    print(f"proxy renewed via local urgen: {_short(proxy)} "
+                          f"(exit {ip})", flush=True)
+                    return proxy
+            print(f"proxy {_short(proxy)} usable but exit {ip} already used; "
+                  "discarding", flush=True)
+            return ""
+        # URnetwork's edge accepts the connection but the upstream provider is
+        # offline (CONNECT hangs), so the browser would fail every page load.
+        print(f"proxy {_short(proxy)} does not tunnel (no connection); "
+              "discarding", flush=True)
+        return ""
 
     def _generate_local(self) -> str:
         outbound = [p for p in self.known if p]
         try:
-            return generate_local_proxy(outbound)
+            fresh = generate_local_proxy(outbound)
         except Exception as exc:  # noqa: BLE001 - keep the current proxy
             if not outbound:
                 print(f"proxy rotation failed: {str(exc)[:200]}", flush=True)
@@ -374,10 +413,14 @@ class ProxyPool:
             print(f"proxy generation via {len(outbound)} existing proxy(ies) failed: "
                   f"{str(exc)[:180]}; retrying direct", flush=True)
             try:
-                return generate_local_proxy([])
+                fresh = generate_local_proxy([])
             except Exception as exc2:  # noqa: BLE001
                 print(f"proxy rotation failed: {str(exc2)[:200]}", flush=True)
                 return ""
+        # urgen reports the proxy the API issued, not that it tunnels. Verify
+        # the exit before the browser gets it: a dead exit otherwise burns 3
+        # x 60s of page-load retries plus the HTTP bootstrap per account.
+        return self._accept_local_proxy(fresh) if fresh else ""
 
     def _new_proxy(self, reason: str) -> str:
         """Generate a proxy (slow: network + subprocess). Never holds _lock."""
@@ -413,6 +456,19 @@ class ProxyPool:
         return lease["url"]
 
     # -- per-account lease ------------------------------------------------
+    def current(self) -> str:
+        """Proxy this worker thread holds now, if it is still usable.
+
+        Returns "" when the lease was retired (failure reported): the caller
+        should then acquire a replacement.
+        """
+        with self._lock:
+            url = getattr(self._local, "lease", "")
+            if url and any(p["url"] == url and p["uses"] < self.max_uses
+                           for p in self.leases):
+                return url
+            return ""
+
     def acquire(self) -> str:
         """Proxy for the next account (one lease per parallel worker)."""
         rotate = False

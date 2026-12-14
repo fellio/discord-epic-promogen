@@ -129,9 +129,12 @@ def main() -> int:
                                        promo_wait_async=True,
                                        promo_webhook_url=PROMO_WEBHOOK_URL)
                     if rc in (2, 3):  # register page never loaded / Epic blocked the IP
-                        # rc 3: the blocked exit was already rotated inside run_manual;
+                        # rc 3: run_manual already rotated (blocked exit) or only
+                        # requested a rotation (NoneCap cannot solve here) -
+                        # reuse the proxy this worker holds instead of asking
+                        # the pool for (and possibly generating) another one.
                         # rc 2: rotate now (dead/slow proxy).
-                        retry_proxy = (pool.acquire() if rc == 3
+                        retry_proxy = ((pool.current() or pool.acquire()) if rc == 3
                                        else pool.rotate_now("register page load failed"))
                         if retry_proxy and retry_proxy != proxy:
                             print(f"account #{created}: retrying with a fresh proxy",
