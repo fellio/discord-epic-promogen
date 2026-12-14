@@ -101,43 +101,47 @@ def main() -> int:
     def worker() -> None:
         nonlocal counter
         while not stop.is_set():
-            with counter_lock:
-                counter += 1
-                created = counter
-            proxy = (PROXY_LIST[(created - 1) % len(PROXY_LIST)]
-                     if PROXY_LIST else pool.acquire())
-            print(f"\n=== manual_register24: account #{created} "
-                  f"({time.strftime('%H:%M:%S')}) ===", flush=True)
-            _phost = urllib.parse.urlparse(proxy).hostname or ""
-            _phost = _phost.split(".", 1)[-1] if _phost.count(".") >= 2 else _phost
-            _plabel = f"{_phost}:{urllib.parse.urlparse(proxy).port or ''}" if proxy else "(direct)"
-            print(f"proxy: {_plabel} "
-                  f"({'rotated ' + str((created - 1) % len(PROXY_LIST) + 1) + '/' + str(len(PROXY_LIST)) if PROXY_LIST else 'PROXY'})",
-                  flush=True)
-            rc = None
             try:
-                rc = mr.run_manual(proxy, MAIL_DOMAIN, CAPTCHA_WAIT,
-                                   register_only=REGISTER_ONLY,
-                                   webhook_timeout=WEBHOOK_TIMEOUT,
-                                   promo_wait_async=True,
-                                   promo_webhook_url=PROMO_WEBHOOK_URL)
-                if rc in (2, 3):  # register page never loaded / Epic blocked the IP
-                    # rc 3: the blocked exit was already rotated inside run_manual;
-                    # rc 2: rotate now (dead/slow proxy).
-                    retry_proxy = (pool.acquire() if rc == 3
-                                   else pool.rotate_now("register page load failed"))
-                    if retry_proxy and retry_proxy != proxy:
-                        print(f"account #{created}: retrying with a fresh proxy",
-                              flush=True)
-                        rc = mr.run_manual(retry_proxy, MAIL_DOMAIN, CAPTCHA_WAIT,
-                                           register_only=REGISTER_ONLY,
-                                           webhook_timeout=WEBHOOK_TIMEOUT,
-                                           promo_wait_async=True,
-                                           promo_webhook_url=PROMO_WEBHOOK_URL)
-            except Exception as exc:  # noqa: BLE001 - keep going
-                print(f"account #{created} failed: {type(exc).__name__}: {exc}",
+                with counter_lock:
+                    counter += 1
+                    created = counter
+                proxy = (PROXY_LIST[(created - 1) % len(PROXY_LIST)]
+                         if PROXY_LIST else pool.acquire())
+                print(f"\n=== manual_register24: account #{created} "
+                      f"({time.strftime('%H:%M:%S')}) ===", flush=True)
+                _phost = urllib.parse.urlparse(proxy).hostname or ""
+                _phost = _phost.split(".", 1)[-1] if _phost.count(".") >= 2 else _phost
+                _plabel = f"{_phost}:{urllib.parse.urlparse(proxy).port or ''}" if proxy else "(direct)"
+                print(f"proxy: {_plabel} "
+                      f"({'rotated ' + str((created - 1) % len(PROXY_LIST) + 1) + '/' + str(len(PROXY_LIST)) if PROXY_LIST else 'PROXY'})",
+                      flush=True)
+                rc = None
+                try:
+                    rc = mr.run_manual(proxy, MAIL_DOMAIN, CAPTCHA_WAIT,
+                                       register_only=REGISTER_ONLY,
+                                       webhook_timeout=WEBHOOK_TIMEOUT,
+                                       promo_wait_async=True,
+                                       promo_webhook_url=PROMO_WEBHOOK_URL)
+                    if rc in (2, 3):  # register page never loaded / Epic blocked the IP
+                        # rc 3: the blocked exit was already rotated inside run_manual;
+                        # rc 2: rotate now (dead/slow proxy).
+                        retry_proxy = (pool.acquire() if rc == 3
+                                       else pool.rotate_now("register page load failed"))
+                        if retry_proxy and retry_proxy != proxy:
+                            print(f"account #{created}: retrying with a fresh proxy",
+                                  flush=True)
+                            rc = mr.run_manual(retry_proxy, MAIL_DOMAIN, CAPTCHA_WAIT,
+                                               register_only=REGISTER_ONLY,
+                                               webhook_timeout=WEBHOOK_TIMEOUT,
+                                               promo_wait_async=True,
+                                               promo_webhook_url=PROMO_WEBHOOK_URL)
+                except Exception as exc:  # noqa: BLE001 - keep going
+                    print(f"account #{created} failed: {type(exc).__name__}: {exc}",
+                          file=sys.stderr, flush=True)
+                print(f"=== account #{created} done (rc={rc}) ===", flush=True)
+            except Exception as exc:  # noqa: BLE001 - a worker must never die
+                print(f"worker thread error: {type(exc).__name__}: {exc}; continuing",
                       file=sys.stderr, flush=True)
-            print(f"=== account #{created} done (rc={rc}) ===", flush=True)
             time.sleep(RESTART_DELAY)
 
     threads = [threading.Thread(target=worker, name=f"account-{i + 1}", daemon=True)
@@ -146,7 +150,13 @@ def main() -> int:
         thread.start()
     try:
         while not stop.is_set():
-            time.sleep(1)
+            time.sleep(5)
+            for i, thread in enumerate(threads):
+                if not thread.is_alive():   # belt and braces: bring it back
+                    threads[i] = threading.Thread(target=worker, name=f"account-{i + 1}",
+                                                  daemon=True)
+                    threads[i].start()
+                    print(f"restarted worker thread account-{i + 1}", flush=True)
     except KeyboardInterrupt:
         stop.set()
         print(f"\nStopped after {counter} account(s) started.", file=sys.stderr)
