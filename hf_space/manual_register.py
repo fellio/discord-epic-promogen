@@ -2,7 +2,7 @@
 """Mode 4: manual solve in a real browser, then pure-HTTP continuation.
 
 Flow:
-  1. blowser opens the genuine Epic register page (installed Chrome). We fill
+  1. browser opens the genuine Epic register page (installed Chrome). We fill
      DOB -> email -> details and auto-press Continue to bring up the hCaptcha
      widget/popup. A HUMAN solves the popup in that window.
   2. The browser submits itself (its own Talon wrapper) until Epic shows the
@@ -32,9 +32,12 @@ from pathlib import Path
 import gen
 import nonecap_status
 import proxy_pool
-from capture_captcha import (FIT_CHALLENGE_JS, _HCAP_JS, _fill_display_name, _load_blowser,
+from capture_captcha import (FIT_CHALLENGE_JS, _HCAP_JS, _fill_display_name, _load_browser,
                              _nonecap_args, _nonecap_executable, advance_nonecap_key,
                              nonecap_ext_dir, nonecap_rotate_serial)
+
+# Every Epic 429 rotates the proxy (mobile-IP rotation when available).
+gen.ON_429 = proxy_pool.rotate_ip_or_fail
 
 LOGS = Path("logs")
 DATA = Path("data")  # runtime results; gitignored
@@ -553,7 +556,7 @@ def browser_store_claim(client: "gen.EpicClient", cfg: "gen.Config", actions: li
     API calls from the PDP page origin with the browser's own fingerprint
     and the injected SSO session cookies sidesteps the transfer problem.
     """
-    open_browser = _load_blowser()
+    open_browser = _load_browser()
     ext_args = _nonecap_args()
     if hasattr(os, "geteuid") and os.geteuid() == 0 and "--no-sandbox" not in ext_args:
         ext_args = [*ext_args, "--no-sandbox"]
@@ -879,9 +882,9 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
     print(f"mailbox: {gen.mask_email(ident['email'])} (domain={domain or 'random'})", flush=True)
 
     try:
-        open_browser = _load_blowser()
+        open_browser = _load_browser()
     except ImportError as exc:
-        print(f"ERROR: blowser not importable: {exc}", file=sys.stderr)
+        print(f"ERROR: browser not importable: {exc}", file=sys.stderr)
         return 2
 
     client = gen.EpicClient(cfg)  # only for the register URL; no bootstrap/HTTP here
@@ -890,7 +893,7 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
     browser_cookies: list = []
     browser_ua = ""
     browser_hints: dict | None = None
-    # NOTE: never pass locale= to blowser (blanks hCaptcha iframes; see capture_captcha).
+    # NOTE: never pass locale= to browser (blanks hCaptcha iframes; see capture_captcha).
     ext_args = _nonecap_args()
     ext_browser = _nonecap_executable() if ext_args else None
     launch_kwargs: dict = {"headless": False, "proxy": proxy or None, "profile": "temp",

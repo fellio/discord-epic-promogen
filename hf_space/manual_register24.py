@@ -118,7 +118,9 @@ def main() -> int:
         os.environ["PROXY_GEN_FALLBACK_CMD"] = URGEN_FALLBACK_CMD
         os.environ["PROXY_FALLBACK_AFTER"] = str(PROXY_FALLBACK_AFTER)
         os.environ["PROXY_PREFER_LOCAL"] = "1"   # polandgen before the Worker
-        pool_target = 1   # one rotating mobile proxy shared by all workers
+        # Keep one proxy per parallel worker in reserve: the mobile IP can
+        # only be rotated once a minute, so a spare must already exist.
+        pool_target = PARALLEL
     print(f"proxy source: {source}", flush=True)
     pool = proxy_pool.ProxyPool(PROXY, max_uses=PROXY_MAX_USES,
                                 target_count=pool_target)

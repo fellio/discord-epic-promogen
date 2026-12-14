@@ -781,6 +781,20 @@ def _impersonate_for_ua(ua: str) -> str | None:
     return None
 
 
+# Called whenever Epic answers 429 (rate limit): wired by manual_register to
+# the proxy pool so the exit IP is rotated in every situation.
+ON_429 = None
+
+
+def _notify_429(url: str) -> None:
+    if ON_429 is None:
+        return
+    try:
+        ON_429(f"429 on {url}")
+    except Exception:  # noqa: BLE001 - rotation must never break the request
+        pass
+
+
 def _retry_after_seconds(resp) -> float | None:
     try:
         raw = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
@@ -1151,6 +1165,8 @@ class EpicClient:
         # re-solve fresh (up to 3 rounds) instead of giving up at once.
         rate_retries = 0
         while True:
+            if getattr(resp, "status_code", None) == 429:
+                _notify_429(url)
             if getattr(resp, "status_code", None) == 429 and rate_retries < 3:
                 rate_retries += 1
                 wait_s = _retry_after_seconds(resp)
@@ -2048,13 +2064,13 @@ def attach_browser_cf_solver(client: EpicClient) -> None:
     """Wire the real-browser cf_clearance fallback (capture_captcha) onto a client.
 
     Lazy import: capture_captcha imports gen, so this must not run at module
-    import time. No-op when EPIC_CF_BROWSER=0 or blowser is unavailable.
+    import time. No-op when EPIC_CF_BROWSER=0 or browser is unavailable.
     """
     if os.environ.get("EPIC_CF_BROWSER", "1").strip().lower() in ("0", "off", "false", "no"):
         return
     try:
         from capture_captcha import solve_cf_clearance_browser
-    except Exception as exc:  # noqa: BLE001 - blowser ordering/install issues are non-fatal
+    except Exception as exc:  # noqa: BLE001 - browser ordering/install issues are non-fatal
         log(f"browser cf solver unavailable ({exc}); cfsolve/manual clearance only")
         return
     client.browser_cf_solver = solve_cf_clearance_browser

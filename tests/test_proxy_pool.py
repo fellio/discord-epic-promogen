@@ -277,6 +277,17 @@ class ProxyPoolTest(unittest.TestCase):
         self.assertEqual(got, "https://local.example:1")
         self.assertEqual(calls[0], "local")
 
+    def test_epic_429_hook_reports(self):
+        import gen
+        calls: list[str] = []
+        saved = gen.ON_429
+        gen.ON_429 = calls.append
+        try:
+            gen._notify_429("https://example.com/api")
+        finally:
+            gen.ON_429 = saved
+        self.assertEqual(calls, ["429 on https://example.com/api"])
+
     def test_rotate_now_returns_fresh_proxy(self):
         pool = self._pool()
         proxy_pool.set_active_pool(pool)
