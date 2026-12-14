@@ -204,16 +204,13 @@ def _parse_gen_output(stdout: str) -> str:
     return ""
 
 
-def generate_local_proxy(outbound: list[str] | None = None,
-                         timeout: float = 300.0) -> str:
-    """Run the local proxy generator and return the HTTPS proxy URL.
+# Consecutive failures of the primary local generator (urgen). Once it is
+# blocked a few times, the fallback generator (polandgen) is preferred.
+_LOCAL_FAILURES = 0
 
-    PROXY_GEN_CMD overrides the generator (e.g. a polandgen command); the
-    default is urgen/create.py (URnetwork acc gen). `outbound` proxies are
-    written to urgen/proxies.txt and used for the generator's own HTTP calls
-    (a shared datacenter IP is rate-limited).
-    """
-    command = os.environ.get("PROXY_GEN_CMD", "").strip()
+
+def _run_generator(command: str, outbound: list[str] | None,
+                   timeout: float) -> str:
     if command:
         argv = shlex.split(command)
         cwd = None
@@ -237,6 +234,46 @@ def generate_local_proxy(outbound: list[str] | None = None,
     if not url:
         raise RuntimeError(f"proxy generator produced no proxy URL: {proc.stdout[-300:]}")
     return url
+
+
+def generate_local_proxy(outbound: list[str] | None = None,
+                         timeout: float = 300.0) -> str:
+    """Run the local proxy generators and return the HTTPS proxy URL.
+
+    PROXY_GEN_CMD overrides the primary generator (default urgen/create.py,
+    the URnetwork acc gen). PROXY_GEN_FALLBACK_CMD is used when the primary
+    failed PROXY_FALLBACK_AFTER times in a row (e.g. polandgen when URnetwork
+    keeps blocking). `outbound` proxies are handed to the primary generator
+    for its own HTTP calls (a shared datacenter IP is rate-limited).
+    """
+    global _LOCAL_FAILURES
+    fallback = os.environ.get("PROXY_GEN_FALLBACK_CMD", "").strip()
+    try:
+        threshold = int(os.environ.get("PROXY_FALLBACK_AFTER", "3") or 3)
+    except ValueError:
+        threshold = 3
+    prefer_fallback = bool(fallback) and _LOCAL_FAILURES >= threshold
+    order = [("fallback", fallback), ("primary", "")] if prefer_fallback \
+        else [("primary", ""), ("fallback", fallback)]
+    errors: list[str] = []
+    for kind, command in order:
+        if kind == "fallback" and not command:
+            continue
+        try:
+            url = _run_generator(command, outbound if kind == "primary" else None,
+                                 timeout)
+        except Exception as exc:  # noqa: BLE001 - try the other generator
+            errors.append(f"{kind}: {str(exc)[:220]}")
+            if kind == "primary":
+                _LOCAL_FAILURES += 1
+            continue
+        if kind == "primary":
+            _LOCAL_FAILURES = 0
+        else:
+            print("using the fallback proxy generator (polandgen)", flush=True)
+            _LOCAL_FAILURES = max(_LOCAL_FAILURES, threshold)
+        return url
+    raise RuntimeError("; ".join(errors)[-500:] or "no proxy generator configured")
 
 
 class ProxyPool:

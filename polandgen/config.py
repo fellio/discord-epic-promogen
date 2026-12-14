@@ -20,7 +20,8 @@ DEFAULTS = {
     "mail_api_key": os.environ.get("TEMPMAIL_CREATE_API_KEY", ""),
     "mail_domain": "",          # empty = let the server pick
     # browser
-    "browser_executable": os.environ.get("PROXY_POLAND_BROWSER", ""),
+    "browser_executable": (os.environ.get("PROXY_POLAND_BROWSER", "")
+                           or os.environ.get("EPIC_NONECAP_BROWSER", "")),
     "headless": False,
     "proxy": "",                # outbound proxy for the browser, optional
     # account

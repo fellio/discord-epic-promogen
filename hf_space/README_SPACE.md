@@ -91,6 +91,7 @@ dataset when it stops. Promo links are also delivered via webhook.
 | `PROXY_MAX_USES` | `9` | Accounts per exit IP (NoneCap free tier: 100 credits per IP, 10 per solve) |
 | `NONECAP_FALLBACK_KEYS` | `[]` | Keys tried in order when the primary key runs out of credits |
 | `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | `""` | ur.io Worker used to create proxies from Cloudflare's addresses |
+| `PROXY_FALLBACK_AFTER` / `PROXY_GEN_FALLBACK_CMD` | `3` / `polandgen/create.py` | switch generator after repeated urgen failures |
 
 - While API-key credits remain, the configured proxy is used.
 - When the keys are exhausted, the free tier takes over and a new IP is obtained every

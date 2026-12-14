@@ -36,6 +36,12 @@ PROXY_LIST: list[str] = []
 # (urgen/ = ur.io acc gen) every PROXY_MAX_USES accounts to get a new IP's
 # free quota. Ignored while PROXY_LIST is non-empty.
 PROXY_MAX_USES = 9
+# Local proxy generators: urgen (URnetwork) first; after this many consecutive
+# failures switch to polandgen (proxypoland.com mobile proxies).
+PROXY_FALLBACK_AFTER = 3
+POLANDGEN_CMD = f"{sys.executable} polandgen/create.py"
+# Temp-mail API also used by polandgen (same contract as gen.TempMail).
+MAIL_BASE = "https://temp-mail.example.workers.dev"
 # ur.io Worker (Cloudflare) - owns the URnetwork account registry, so proxy
 # renewal runs from Cloudflare's addresses instead of the rate-limited Space
 # IP. Each renewed proxy is exit-IP checked before use. Empty = local urgen.
@@ -74,6 +80,11 @@ def _export_env() -> None:
     os.environ["WEBHOOK_POLL"] = str(WEBHOOK_POLL)
     os.environ["EPIC_COUNTRY"] = COUNTRY
     os.environ.pop("EPIC_PROXY", None)   # PROXY is passed explicitly
+    os.environ.setdefault("PROXY_FALLBACK_AFTER", str(PROXY_FALLBACK_AFTER))
+    if POLANDGEN_CMD:
+        os.environ.setdefault("PROXY_GEN_FALLBACK_CMD", POLANDGEN_CMD)
+    if MAIL_BASE:
+        os.environ.setdefault("TEMPMAIL_BASE", MAIL_BASE)
     if NONECAP_USER_KEY:
         os.environ["NONECAP_USER_KEY"] = NONECAP_USER_KEY
     # else: leave any ambient NONECAP_USER_KEY (Space secret / .env) intact

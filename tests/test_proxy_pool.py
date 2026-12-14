@@ -11,6 +11,8 @@ from pathlib import Path
 import capture_captcha
 import proxy_pool
 
+REAL_GENERATE_LOCAL = proxy_pool.generate_local_proxy
+
 
 class ProxyPoolTest(unittest.TestCase):
     def setUp(self):
@@ -199,6 +201,36 @@ class ProxyPoolTest(unittest.TestCase):
         self.assertEqual(fresh, "https://p2.example:2")
         self.assertEqual(reissued, ["s1"])
         self.assertEqual(created, [1])
+
+    def test_local_generator_prefers_fallback_after_failures(self):
+        os.environ["PROXY_GEN_FALLBACK_CMD"] = "fallback-gen"
+        os.environ["PROXY_FALLBACK_AFTER"] = "2"
+        calls: list[str] = []
+
+        def fake(command, outbound, timeout):
+            calls.append(command)
+            if command != "fallback-gen":
+                raise RuntimeError("blocked from your network address")
+            return "https://fallback.example:1"
+
+        saved = proxy_pool._run_generator
+        proxy_pool._run_generator = fake
+        proxy_pool._LOCAL_FAILURES = 0
+        stub = proxy_pool.generate_local_proxy
+        proxy_pool.generate_local_proxy = REAL_GENERATE_LOCAL
+        try:
+            self.assertEqual(proxy_pool.generate_local_proxy(),
+                             "https://fallback.example:1")
+            self.assertEqual(calls[0], "")            # primary tried first
+            calls.clear()
+            proxy_pool.generate_local_proxy()
+            self.assertEqual(calls[0], "fallback-gen")  # now preferred
+        finally:
+            proxy_pool._run_generator = saved
+            proxy_pool.generate_local_proxy = stub
+            proxy_pool._LOCAL_FAILURES = 0
+            os.environ.pop("PROXY_GEN_FALLBACK_CMD", None)
+            os.environ.pop("PROXY_FALLBACK_AFTER", None)
 
     def test_rotate_now_returns_fresh_proxy(self):
         pool = self._pool()
