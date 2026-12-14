@@ -525,7 +525,14 @@ class ProxyPool:
 
     def _new_proxy(self, reason: str) -> str:
         """Generate a proxy (slow: network + subprocess). Never holds _lock."""
-        fresh = self._renew_via_worker() or self._generate_local()
+        prefer_local = os.environ.get("PROXY_PREFER_LOCAL", "").strip().lower() \
+            in ("1", "true", "yes", "on")
+        if prefer_local:
+            # The user picked the local generator (e.g. polandgen): don't let
+            # the ur.io Worker path run first and waste minutes on dead proxies.
+            fresh = self._generate_local() or self._renew_via_worker()
+        else:
+            fresh = self._renew_via_worker() or self._generate_local()
         with self._lock:
             if fresh:
                 self._gen_failures = 0

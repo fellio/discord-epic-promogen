@@ -111,11 +111,13 @@ def main() -> int:
     if source == "urgen":
         os.environ.pop("PROXY_GEN_CMD", None)
         os.environ.pop("PROXY_GEN_FALLBACK_CMD", None)
+        os.environ.pop("PROXY_PREFER_LOCAL", None)
         pool_target = PARALLEL
     else:
         os.environ["PROXY_GEN_CMD"] = POLANDGEN_CMD
         os.environ["PROXY_GEN_FALLBACK_CMD"] = URGEN_FALLBACK_CMD
         os.environ["PROXY_FALLBACK_AFTER"] = str(PROXY_FALLBACK_AFTER)
+        os.environ["PROXY_PREFER_LOCAL"] = "1"   # polandgen before the Worker
         pool_target = 1   # one rotating mobile proxy shared by all workers
     print(f"proxy source: {source}", flush=True)
     pool = proxy_pool.ProxyPool(PROXY, max_uses=PROXY_MAX_USES,

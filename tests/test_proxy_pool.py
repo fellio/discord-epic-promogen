@@ -252,6 +252,31 @@ class ProxyPoolTest(unittest.TestCase):
         self.assertEqual(captured["env"]["POLAND_OUTBOUND_PROXY"],
                          "https://out.example:2")
 
+    def test_prefer_local_runs_polandgen_before_worker(self):
+        os.environ["PROXY_PREFER_LOCAL"] = "1"
+        os.environ["URGEN_WORKER_URL"] = "https://worker.example"
+        os.environ["URGEN_WORKER_SECRET"] = "secret"
+        calls: list[str] = []
+        saved = (proxy_pool.worker_accounts, proxy_pool.generate_local_proxy,
+                 proxy_pool.proxy_exit_ip)
+        try:
+            proxy_pool.worker_accounts = lambda: calls.append("worker") or []
+            proxy_pool.generate_local_proxy = (
+                lambda outbound=None, timeout=300: calls.append("local")
+                or "https://local.example:1")
+            proxy_pool.proxy_exit_ip = lambda proxy, timeout=25: "1.1.1.1"
+            pool = self._pool()
+            pool.request_rotation("test")
+            got = pool.acquire()
+        finally:
+            (proxy_pool.worker_accounts, proxy_pool.generate_local_proxy,
+             proxy_pool.proxy_exit_ip) = saved
+            del os.environ["PROXY_PREFER_LOCAL"]
+            del os.environ["URGEN_WORKER_URL"]
+            del os.environ["URGEN_WORKER_SECRET"]
+        self.assertEqual(got, "https://local.example:1")
+        self.assertEqual(calls[0], "local")
+
     def test_rotate_now_returns_fresh_proxy(self):
         pool = self._pool()
         proxy_pool.set_active_pool(pool)
