@@ -121,9 +121,12 @@ def main() -> int:
                                    webhook_timeout=WEBHOOK_TIMEOUT,
                                    promo_wait_async=True,
                                    promo_webhook_url=PROMO_WEBHOOK_URL)
-                if rc == 2:  # register page never loaded (dead/slow exit IP)
-                    retry_proxy = pool.rotate_now("register page load failed")
-                    if retry_proxy:
+                if rc in (2, 3):  # register page never loaded / Epic blocked the IP
+                    # rc 3: the blocked exit was already rotated inside run_manual;
+                    # rc 2: rotate now (dead/slow proxy).
+                    retry_proxy = (pool.acquire() if rc == 3
+                                   else pool.rotate_now("register page load failed"))
+                    if retry_proxy and retry_proxy != proxy:
                         print(f"account #{created}: retrying with a fresh proxy",
                               flush=True)
                         rc = mr.run_manual(retry_proxy, MAIL_DOMAIN, CAPTCHA_WAIT,

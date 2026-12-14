@@ -2,7 +2,7 @@
 """Mode 4: manual solve in a real browser, then pure-HTTP continuation.
 
 Flow:
-  1. browser opens the genuine Epic register page (installed Chrome). We fill
+  1. blowser opens the genuine Epic register page (installed Chrome). We fill
      DOB -> email -> details and auto-press Continue to bring up the hCaptcha
      widget/popup. A HUMAN solves the popup in that window.
   2. The browser submits itself (its own Talon wrapper) until Epic shows the
@@ -31,7 +31,7 @@ from pathlib import Path
 
 import gen
 import proxy_pool
-from capture_captcha import (FIT_CHALLENGE_JS, _HCAP_JS, _fill_display_name, _load_browser,
+from capture_captcha import (FIT_CHALLENGE_JS, _HCAP_JS, _fill_display_name, _load_blowser,
                              _nonecap_args, _nonecap_executable, advance_nonecap_key)
 
 LOGS = Path("logs")
@@ -497,7 +497,7 @@ def browser_store_claim(client: "gen.EpicClient", cfg: "gen.Config", actions: li
     API calls from the PDP page origin with the browser's own fingerprint
     and the injected SSO session cookies sidesteps the transfer problem.
     """
-    open_browser = _load_browser()
+    open_browser = _load_blowser()
     ext_args = _nonecap_args()
     if hasattr(os, "geteuid") and os.geteuid() == 0 and "--no-sandbox" not in ext_args:
         ext_args = [*ext_args, "--no-sandbox"]
@@ -816,9 +816,9 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
     print(f"mailbox: {gen.mask_email(ident['email'])} (domain={domain or 'random'})", flush=True)
 
     try:
-        open_browser = _load_browser()
+        open_browser = _load_blowser()
     except ImportError as exc:
-        print(f"ERROR: browser not importable: {exc}", file=sys.stderr)
+        print(f"ERROR: blowser not importable: {exc}", file=sys.stderr)
         return 2
 
     client = gen.EpicClient(cfg)  # only for the register URL; no bootstrap/HTTP here
@@ -827,7 +827,7 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
     browser_cookies: list = []
     browser_ua = ""
     browser_hints: dict | None = None
-    # NOTE: never pass locale= to browser (blanks hCaptcha iframes; see capture_captcha).
+    # NOTE: never pass locale= to blowser (blanks hCaptcha iframes; see capture_captcha).
     ext_args = _nonecap_args()
     ext_browser = _nonecap_executable() if ext_args else None
     launch_kwargs: dict = {"headless": False, "proxy": proxy or None, "profile": "temp",
@@ -853,6 +853,7 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
                 # Diagnose what actually rendered: CF block/challenge page,
                 # redirect to login/error, or a slow page that just needs
                 # more time. Title+URL+first body text pinpoints it.
+                blocked = False
                 try:
                     diag = b.evaluate(
                         "() => ({url: location.href, title: document.title, "
@@ -866,8 +867,21 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
                               f"htmlLen={diag.get('htmlLen')} bodyChildren={diag.get('bodyChildren')} "
                               f"text={str(diag.get('text', ''))[:300]!r}",
                               flush=True)
+                        text = str(diag.get("text", "")).lower()
+                        blocked = ("access denied" in text
+                                   or "request has been blocked" in text)
                 except Exception:
                     pass
+                if blocked:
+                    # Epic denied this exit IP outright: retrying the same
+                    # proxy cannot help. Rotate now and let the caller retry
+                    # the account on the fresh IP.
+                    fresh = proxy_pool.fresh_proxy("Epic access denied (blocked exit IP)")
+                    print("ERROR: Epic blocked this exit IP"
+                          + ("; rotated proxy - retrying the account" if fresh
+                             else "; could not rotate the proxy")
+                          + ". Screenshot: logs/manual4_loadfail.png", file=sys.stderr)
+                    return 3 if fresh else 2
                 b.wait(3.0)
         if not loaded:
             shot(b, "manual4_loadfail.png")

@@ -272,6 +272,7 @@ class ProxyPool:
             self.serial = capture_captcha.nonecap_rotate_serial()
             fresh = self._new_proxy_locked(reason)
             if fresh:
+                self.key_proxy = fresh
                 self.leases.append({"url": fresh, "uses": 1})
                 self._local.lease = fresh
                 self._save()
