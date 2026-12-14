@@ -54,8 +54,16 @@ from pathlib import Path
 
 import gen
 
-BROWSER_DIR = os.environ.get(
-    "BP_BROWSER_DIR", "/Users/harutoueda/Downloads/browser")
+def _default_browser_dir() -> str:
+    """The bundled browser package (works in both the repo and the HF Space)."""
+    here = Path(__file__).resolve().parent
+    for candidate in (here / "browser", here.parent / "browser"):
+        if candidate.is_dir():
+            return str(candidate)
+    return str(here.parent / "browser")
+
+
+BROWSER_DIR = os.environ.get("BP_BROWSER_DIR", "") or _default_browser_dir()
 
 # The hCaptcha challenge iframe is taller than a laptop viewport once Epic's
 # "One more step" modal is open, which hides the bottom controls ("Next" /
@@ -182,6 +190,10 @@ def _active_nonecap_key() -> str:
     if not keys:
         return ""
     with _NONECAP_KEY_LOCK:
+        if _NONECAP_EXHAUSTED:
+            # Credits are gone: provisioning the dead key makes the extension
+            # refuse to solve at all. Run it on the per-IP free tier instead.
+            return ""
         return keys[min(_NONECAP_KEY_INDEX, len(keys) - 1)]
 
 
@@ -242,12 +254,19 @@ def _apply_nonecap_provision(ext_dir: Path) -> None:
     environment (Space secret) or NONECAP_USER_KEY in manual_register24.
     """
     key = _active_nonecap_key()
+    provision = Path(ext_dir) / "provision.json"
     if not key:
+        # No key configured, or its credits are exhausted: the extension has
+        # to run on the free per-IP tier. A stale provision.json holding a
+        # dead key would make it fail instead, so remove it.
+        try:
+            provision.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"warning: could not remove {provision}: {exc}", file=sys.stderr)
         return
     if not key.startswith("nc_live_"):
         print(f"warning: NONECAP_USER_KEY does not look like an nc_live_ key; skipping provision.json", file=sys.stderr)
         return
-    provision = Path(ext_dir) / "provision.json"
     payload = {"key": key,
                "settings": {"autoSolve": True, "style": "fast", "showOverlay": True}}
     try:
