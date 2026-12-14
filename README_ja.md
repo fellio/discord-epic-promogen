@@ -122,6 +122,8 @@ python3 src/capture_captcha.py
 
 Worker をデプロイしなくても `urgen/` によるローカル生成は動きますが、共有のデータセンターIPでは URnetwork にアカウント作成をレート制限されることがあるため、Worker 経由の方が安定します。
 
+`PROXY_GEN_CMD` で任意の生成コマンドに差し替えられます（`http`/`https` を含むJSONを1行出力するもの）。例: `PROXY_GEN_CMD="python3 polandgen/create.py"`（`polandgen/README.md` 参照）。
+
 ## 設定（`.env` の主な項目）
 
 | 変数 | 用途 |

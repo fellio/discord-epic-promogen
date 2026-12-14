@@ -26,3 +26,7 @@ src/urgen/state/
 
 # urgen outbound proxy list written at runtime
 proxies.txt
+
+# polandgen runtime state / local config
+polandgen/state/
+polandgen/config.json

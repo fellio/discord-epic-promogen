@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import threading
@@ -187,36 +188,55 @@ def proxy_exit_ip(proxy: str, timeout: float = 12.0) -> str:
 # ---------------------------------------------------------------------------
 # Local generation (urgen/create.py subprocess)
 # ---------------------------------------------------------------------------
-def generate_local_proxy(outbound: list[str] | None = None,
-                         timeout: float = 300.0) -> str:
-    """Run urgen/create.py (URnetwork acc gen) and return the HTTPS proxy URL.
-
-    `outbound` proxies are written to urgen/proxies.txt and used for the
-    generator's own HTTP calls (a shared datacenter IP is rate-limited).
-    """
-    urgen = _urgen_dir()
-    proxies_file = urgen / "proxies.txt"
-    try:
-        if outbound:
-            proxies_file.write_text("\n".join(outbound) + "\n", encoding="utf-8")
-        elif proxies_file.exists():
-            proxies_file.unlink()
-    except OSError as exc:
-        print(f"warning: could not write {proxies_file}: {exc}", flush=True)
-    proc = subprocess.run([sys.executable, str(urgen / "create.py")], cwd=str(urgen),
-                          capture_output=True, text=True, timeout=timeout)
-    if proc.returncode != 0:
-        raise RuntimeError(f"urgen failed ({proc.returncode}): "
-                           f"{(proc.stderr or proc.stdout).strip()[-300:]}")
-    for line in reversed(proc.stdout.splitlines()):
+def _parse_gen_output(stdout: str) -> str:
+    """Last JSON line with a proxy URL (urgen/polandgen/any generator)."""
+    for line in reversed((stdout or "").splitlines()):
         line = line.strip()
         if not line.startswith("{"):
             continue
-        data = json.loads(line)
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
         url = data.get("https") or data.get("http") or ""
         if url:
             return url
-    raise RuntimeError(f"urgen produced no proxy URL: {proc.stdout[-300:]}")
+    return ""
+
+
+def generate_local_proxy(outbound: list[str] | None = None,
+                         timeout: float = 300.0) -> str:
+    """Run the local proxy generator and return the HTTPS proxy URL.
+
+    PROXY_GEN_CMD overrides the generator (e.g. a polandgen command); the
+    default is urgen/create.py (URnetwork acc gen). `outbound` proxies are
+    written to urgen/proxies.txt and used for the generator's own HTTP calls
+    (a shared datacenter IP is rate-limited).
+    """
+    command = os.environ.get("PROXY_GEN_CMD", "").strip()
+    if command:
+        argv = shlex.split(command)
+        cwd = None
+    else:
+        urgen = _urgen_dir()
+        argv = [sys.executable, str(urgen / "create.py")]
+        cwd = str(urgen)
+        proxies_file = urgen / "proxies.txt"
+        try:
+            if outbound:
+                proxies_file.write_text("\n".join(outbound) + "\n", encoding="utf-8")
+            elif proxies_file.exists():
+                proxies_file.unlink()
+        except OSError as exc:
+            print(f"warning: could not write {proxies_file}: {exc}", flush=True)
+    proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"proxy generator failed ({proc.returncode}): "
+                           f"{(proc.stderr or proc.stdout).strip()[-300:]}")
+    url = _parse_gen_output(proc.stdout)
+    if not url:
+        raise RuntimeError(f"proxy generator produced no proxy URL: {proc.stdout[-300:]}")
+    return url
 
 
 class ProxyPool:
