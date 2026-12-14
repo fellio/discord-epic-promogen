@@ -611,12 +611,14 @@ class ProxyPool:
         rotate = False
         with self._lock:
             if not capture_captcha.nonecap_free_tier_active():
-                # API-key mode: one proxy; rotate only after a reported failure.
+                # API-key mode: connect directly from the HF Space IP - no
+                # proxy and no URnetwork generation. Only a reported failure
+                # (blocked IP) falls back to generating one.
                 rotate = self.rotate_pending
                 self.rotate_pending = False
                 if not rotate:
-                    self._local.lease = self.key_proxy
-                    return self.key_proxy
+                    self._local.lease = ""
+                    return ""
             else:
                 self.rotate_pending = False   # lease retirement already handled it
                 self.leases = [p for p in self.leases if p["uses"] < self.max_uses]

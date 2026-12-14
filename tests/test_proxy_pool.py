@@ -69,10 +69,10 @@ class ProxyPoolTest(unittest.TestCase):
                                     max_uses=max_uses, target_count=target,
                                     state_file=Path(self.tmp.name) / "pool.json")
 
-    def test_key_mode_never_rotates(self):
+    def test_key_mode_is_direct(self):
         pool = self._pool()
         for _ in range(20):
-            self.assertEqual(pool.acquire(), "https://base.proxy.example.com:7119")
+            self.assertEqual(pool.acquire(), "")   # HF Space IP, no proxy
         self.assertEqual(self.calls, [])
 
     def test_free_tier_rotates_every_max_uses(self):
