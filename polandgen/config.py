@@ -25,7 +25,9 @@ DEFAULTS = {
     "browser_executable": (os.environ.get("PROXY_POLAND_BROWSER", "")
                            or os.environ.get("EPIC_NONECAP_BROWSER", "")),
     "headless": False,
-    "proxy": "",                # outbound proxy for the browser, optional
+    # outbound proxy for the browser; proxy_pool passes the current working
+    # proxy here so the next account is not created from the same limited IP
+    "proxy": os.environ.get("POLAND_OUTBOUND_PROXY", ""),
     # account
     "password": "",             # empty = random
     "name": "John",

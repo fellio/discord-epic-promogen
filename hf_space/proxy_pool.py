@@ -212,9 +212,16 @@ LAST_GEN_META: dict = {}
 
 def _run_generator(command: str, outbound: list[str] | None,
                    timeout: float) -> str:
+    env = None
     if command and command.lower() != "urgen":
         argv = shlex.split(command)
         cwd = None
+        if outbound:
+            # Custom generators (e.g. polandgen) read the outbound proxy from
+            # the environment: creating the next account through an existing
+            # proxy avoids the per-IP registration rate limit.
+            env = dict(os.environ)
+            env["POLAND_OUTBOUND_PROXY"] = outbound[0]
     else:
         # "" (default) or the literal "urgen": the bundled URnetwork acc gen.
         urgen = _urgen_dir()
@@ -228,7 +235,8 @@ def _run_generator(command: str, outbound: list[str] | None,
                 proxies_file.unlink()
         except OSError as exc:
             print(f"warning: could not write {proxies_file}: {exc}", flush=True)
-    proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
+                          timeout=timeout, env=env)
     if proc.returncode != 0:
         raise RuntimeError(f"proxy generator failed ({proc.returncode}): "
                            f"{(proc.stderr or proc.stdout).strip()[-300:]}")
@@ -266,8 +274,7 @@ def generate_local_proxy(outbound: list[str] | None = None,
         if kind == "fallback" and not command:
             continue
         try:
-            out_arg = outbound if (not command or command.lower() == "urgen") else None
-            url = _run_generator(command, out_arg, timeout)
+            url = _run_generator(command, outbound, timeout)
         except Exception as exc:  # noqa: BLE001 - try the other generator
             errors.append(f"{kind}: {str(exc)[:220]}")
             if kind == "primary":
@@ -491,7 +498,10 @@ class ProxyPool:
         return ""
 
     def _generate_local(self) -> str:
-        outbound = [p for p in self.known if p]
+        # The proxy this worker holds right now is the best outbound choice:
+        # the generator then creates the next account from a working IP.
+        current = getattr(self._local, "lease", "")
+        outbound = ([current] if current else []) + [p for p in self.known if p and p != current]
         try:
             fresh = generate_local_proxy(outbound)
         except Exception as exc:  # noqa: BLE001 - keep the current proxy

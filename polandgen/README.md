@@ -42,6 +42,7 @@ python3 polandgen/create.py
 ```
 
 `polandgen/config.json` で `mail_base` / `mail_domain` / `browser_executable` / `proxy` / `password` などを上書きできます（git管理外）。
+`POLAND_OUTBOUND_PROXY`（`proxy_pool.py` が自動で設定）を使うと、作成済みの proxy 経由で次のアカウントを作るので、同一IPの登録レート制限を避けられます。
 
 ## 仕組み
 

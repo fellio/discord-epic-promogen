@@ -232,6 +232,26 @@ class ProxyPoolTest(unittest.TestCase):
             os.environ.pop("PROXY_GEN_FALLBACK_CMD", None)
             os.environ.pop("PROXY_FALLBACK_AFTER", None)
 
+    def test_custom_generator_gets_outbound_env(self):
+        captured: dict = {}
+
+        def fake_run(argv, **kw):
+            import subprocess
+            captured["env"] = kw.get("env")
+            return subprocess.CompletedProcess(
+                argv, 0, stdout='{"https": "https://p.example:1"}', stderr="")
+
+        saved = proxy_pool.subprocess.run
+        proxy_pool.subprocess.run = fake_run
+        try:
+            url = proxy_pool._run_generator("some-gen --flag",
+                                            ["https://out.example:2"], 30)
+        finally:
+            proxy_pool.subprocess.run = saved
+        self.assertEqual(url, "https://p.example:1")
+        self.assertEqual(captured["env"]["POLAND_OUTBOUND_PROXY"],
+                         "https://out.example:2")
+
     def test_rotate_now_returns_fresh_proxy(self):
         pool = self._pool()
         proxy_pool.set_active_pool(pool)
