@@ -11,6 +11,8 @@ CONFIG_FILE = ROOT / "config.json"
 STATE_DIR = ROOT / "state"
 
 API_BASE = "https://proxypoland.com"
+# Public Turnstile sitekey rendered by the site (from the HAR).
+TURNSTILE_SITEKEY = "0x4AAAAAADXYvNJ9GB66Qn7D"
 REGISTER_URL = API_BASE + "/auth/register"
 DASHBOARD_URL = API_BASE + "/dashboard"
 
