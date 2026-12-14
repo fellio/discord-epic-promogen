@@ -24,9 +24,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
-# Kill + restart the worker when accounts.jsonl has not changed for this long
-# (a wedged browser launch or deadlocked rotation would otherwise hang forever).
-WATCHDOG_TIMEOUT = int(os.environ.get("WORKER_WATCHDOG_TIMEOUT", "2700"))
+# Kill + restart the worker when it has shown no progress for this long.
+# One account can legitimately take ~60 min (captcha waits, browser claim,
+# proxy generation), so the default sits above that.
+WATCHDOG_TIMEOUT = int(os.environ.get("WORKER_WATCHDOG_TIMEOUT", "5400"))
 
 
 def _log(message: str) -> None:
@@ -145,10 +146,10 @@ def main() -> int:
     else:
         _log("nonecap: anonymous free tier (per-exit-IP daily quota; set NONECAP_USER_KEY secret to bypass)")
     inject_promo_webhook()
-    browser = ROOT / "browser"
-    if (browser / "browser" / "__init__.py").is_file():
-        os.environ.setdefault("BP_BROWSER_DIR", str(browser))
-        _log(f"browser: {browser}")
+    blowser = ROOT / "blowser"
+    if (blowser / "blowser" / "__init__.py").is_file():
+        os.environ.setdefault("BP_BLOWSER_DIR", str(blowser))
+        _log(f"blowser: {blowser}")
 
     xvfb = start_xvfb()
     env = dict(os.environ)
@@ -204,16 +205,26 @@ def main() -> int:
         current["child"] = child
         # Watchdog: a wedged child (deadlocked proxy rotation, browser launch
         # that never returns, ...) would otherwise hang forever with no output.
-        # Kill it when the data file has not changed for a long time.
+        # Progress = any new account record, proxy state or screenshot.
         progress = {"at": time.monotonic(), "stamp": None}
+
+        def _progress_stamp() -> int:
+            newest = 0
+            for f in (DATA / "accounts.jsonl", DATA / "proxy_pool.json"):
+                try:
+                    newest = max(newest, f.stat().st_mtime_ns)
+                except OSError:
+                    pass
+            try:
+                for f in (ROOT / "logs").glob("*.png"):
+                    newest = max(newest, f.stat().st_mtime_ns)
+            except OSError:
+                pass
+            return newest
 
         def _watch(c: subprocess.Popen = child) -> None:
             while c.poll() is None and not stopping.wait(120):
-                f = DATA / "accounts.jsonl"
-                try:
-                    stamp = (f.stat().st_mtime_ns, f.stat().st_size)
-                except OSError:
-                    stamp = None
+                stamp = _progress_stamp()
                 if stamp != progress["stamp"]:
                     progress["stamp"] = stamp
                     progress["at"] = time.monotonic()

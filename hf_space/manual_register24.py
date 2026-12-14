@@ -97,10 +97,16 @@ def main() -> int:
     counter = 0
     counter_lock = threading.Lock()
     stop = threading.Event()
+    activity: dict[str, float] = {}
+    activity_lock = threading.Lock()
 
     def worker() -> None:
         nonlocal counter
+        failures = 0
+        name = threading.current_thread().name
         while not stop.is_set():
+            with activity_lock:
+                activity[name] = time.monotonic()
             try:
                 with counter_lock:
                     counter += 1
@@ -139,15 +145,24 @@ def main() -> int:
                     print(f"account #{created} failed: {type(exc).__name__}: {exc}",
                           file=sys.stderr, flush=True)
                 print(f"=== account #{created} done (rc={rc}) ===", flush=True)
+                failures = 0 if rc == 0 else failures + 1
             except Exception as exc:  # noqa: BLE001 - a worker must never die
+                failures += 1
                 print(f"worker thread error: {type(exc).__name__}: {exc}; continuing",
                       file=sys.stderr, flush=True)
-            time.sleep(RESTART_DELAY)
+            with activity_lock:
+                activity[name] = time.monotonic()
+            # Back off when things keep failing (temp-mail down, dead proxy...)
+            # instead of hammering every 5 seconds.
+            delay = (RESTART_DELAY if failures == 0
+                     else min(300.0, RESTART_DELAY * (2 ** min(failures, 6))))
+            time.sleep(delay)
 
     threads = [threading.Thread(target=worker, name=f"account-{i + 1}", daemon=True)
                for i in range(max(1, PARALLEL))]
     for thread in threads:
         thread.start()
+    last_warn: dict[str, float] = {}
     try:
         while not stop.is_set():
             time.sleep(5)
@@ -157,6 +172,16 @@ def main() -> int:
                                                   daemon=True)
                     threads[i].start()
                     print(f"restarted worker thread account-{i + 1}", flush=True)
+                else:
+                    # A thread wedged inside a browser call can't be killed;
+                    # at least surface it (CDP calls time out after 60s, so a
+                    # many-minutes gap means a real problem).
+                    with activity_lock:
+                        idle = time.monotonic() - activity.get(thread.name, 0.0)
+                    if idle > 7200 and time.monotonic() - last_warn.get(thread.name, 0) > 600:
+                        last_warn[thread.name] = time.monotonic()
+                        print(f"warning: worker thread {thread.name} has made no progress "
+                              f"for {idle / 60:.0f} min", file=sys.stderr, flush=True)
     except KeyboardInterrupt:
         stop.set()
         print(f"\nStopped after {counter} account(s) started.", file=sys.stderr)

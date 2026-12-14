@@ -35,7 +35,7 @@ LOG_LINES: collections.deque[str] = collections.deque(maxlen=500)
 LOG_LOCK = threading.Lock()
 PROC: subprocess.Popen | None = None
 PROC_LOCK = threading.Lock()
-RESTART_LOCK = threading.Lock()
+RESTART_LOCK = threading.RLock()
 
 
 def _env_flag(name: str, default: str = "1") -> bool:
@@ -61,7 +61,7 @@ def _pump(proc: subprocess.Popen) -> None:
 
 def start_worker() -> str:
     global PROC
-    with PROC_LOCK:
+    with RESTART_LOCK, PROC_LOCK:
         if PROC is not None and PROC.poll() is None:
             return "worker already running"
         PROC = subprocess.Popen(
@@ -79,7 +79,7 @@ def start_worker() -> str:
 
 def stop_worker() -> str:
     global PROC
-    with PROC_LOCK:
+    with RESTART_LOCK, PROC_LOCK:
         if PROC is None or PROC.poll() is not None:
             return "worker not running"
         # Signal the whole group so worker.py's child (manual_register24)

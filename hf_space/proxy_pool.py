@@ -216,6 +216,7 @@ class ProxyPool:
         self.rotate_pending = False
         self._gen_failures = 0
         self._gen_next_try = 0.0
+        self._retired: set[str] = set()   # proxies we must not reuse silently
         state = self._load()
         self.key_proxy = state.get("key_proxy") or base_proxy
         self.leases: list[dict] = [
@@ -241,15 +242,24 @@ class ProxyPool:
     def _save(self) -> None:
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps({
-                "key_proxy": self.key_proxy,
-                "proxies": self.leases,
-                "known": self.known,
-                "used_ips": self.used_ips[:50],
-                "account_uses": self.account_uses,
-            }))
-            os.replace(tmp, self.state_file)
+            # Unique temp name: a second worker process (if one ever runs)
+            # must not lose the state on a shared ".json.tmp".
+            tmp = self.state_file.with_name(
+                f"{self.state_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                tmp.write_text(json.dumps({
+                    "key_proxy": self.key_proxy,
+                    "proxies": self.leases,
+                    "known": self.known,
+                    "used_ips": self.used_ips[:50],
+                    "account_uses": self.account_uses,
+                }))
+                os.replace(tmp, self.state_file)
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         except Exception:  # noqa: BLE001 - persistence is best-effort
             pass
 
@@ -262,6 +272,8 @@ class ProxyPool:
             for lease in self.leases:
                 if lease["url"] == url:
                     lease["uses"] = self.max_uses
+            if url:
+                self._retired.add(url)
             self._save()
         if reason:
             print(f"proxy rotation requested ({reason})", flush=True)
@@ -275,7 +287,12 @@ class ProxyPool:
         if fresh:
             with self._lock:
                 self.key_proxy = fresh
-                self.leases.append({"url": fresh, "uses": 1})
+                # Replace this worker's lease instead of piling up new ones.
+                current = getattr(self._local, "lease", "")
+                self.leases = [p for p in self.leases if p["url"] != current]
+                self.leases = ([{"url": fresh, "uses": 1}]
+                               + [p for p in self.leases if p["url"] != fresh])
+                del self.leases[self.target_count:]
                 self._local.lease = fresh
                 self._save()
         return fresh
@@ -284,8 +301,11 @@ class ProxyPool:
     def _accept_worker_proxy(self, proxy: str) -> str:
         """Return `proxy` when it works and its exit IP has not been used yet."""
         ip = proxy_exit_ip(proxy, timeout=12)
-        if ip and ip not in self.used_ips:
-            self.used_ips = ([ip] + [x for x in self.used_ips if x != ip])[:50]
+        with self._lock:   # _save() iterates these from other threads
+            fresh_ip = bool(ip) and ip not in self.used_ips
+            if fresh_ip:
+                self.used_ips = ([ip] + [x for x in self.used_ips if x != ip])[:50]
+        if fresh_ip:
             print(f"proxy renewed via ur.io worker: {_short(proxy)} (exit {ip})",
                   flush=True)
             return proxy
@@ -309,7 +329,8 @@ class ProxyPool:
                 proxy = worker_reissue(sid)  # safe: this Worker owns the account
                 ok = self._accept_worker_proxy(proxy) if proxy else ""
             if ok:
-                self.account_uses[sid] = self.account_uses.get(sid, 0) + 1
+                with self._lock:
+                    self.account_uses[sid] = self.account_uses.get(sid, 0) + 1
                 return ok
         proxy = worker_create(timeout=300)
         return self._accept_worker_proxy(proxy) if proxy else ""
@@ -351,6 +372,9 @@ class ProxyPool:
 
     def _take_lease_locked(self) -> str:
         """Use the least-used live lease (or the base proxy when none is left)."""
+        if not self.leases and self.base not in self._retired:
+            # Track the base proxy as a lease too, so a failure can retire it.
+            self.leases.append({"url": self.base, "uses": 0})
         if not self.leases:
             self._local.lease = self.base
             return self.base

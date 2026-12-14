@@ -2048,13 +2048,13 @@ def attach_browser_cf_solver(client: EpicClient) -> None:
     """Wire the real-browser cf_clearance fallback (capture_captcha) onto a client.
 
     Lazy import: capture_captcha imports gen, so this must not run at module
-    import time. No-op when EPIC_CF_BROWSER=0 or browser is unavailable.
+    import time. No-op when EPIC_CF_BROWSER=0 or blowser is unavailable.
     """
     if os.environ.get("EPIC_CF_BROWSER", "1").strip().lower() in ("0", "off", "false", "no"):
         return
     try:
         from capture_captcha import solve_cf_clearance_browser
-    except Exception as exc:  # noqa: BLE001 - browser ordering/install issues are non-fatal
+    except Exception as exc:  # noqa: BLE001 - blowser ordering/install issues are non-fatal
         log(f"browser cf solver unavailable ({exc}); cfsolve/manual clearance only")
         return
     client.browser_cf_solver = solve_cf_clearance_browser

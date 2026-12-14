@@ -152,10 +152,17 @@ def _session_wrapper(client: gen.EpicClient) -> dict:
 # ---------------------------------------------------------------------------
 _HCAP_JS = """() => {
     const h = window.hcaptcha;
-    if (!h || typeof h.getResponse !== 'function') return {};
     let token = '', resp_key = '';
-    try { token = h.getResponse() || ''; } catch (e) {}
-    try { resp_key = h.getRespKey() || ''; } catch (e) {}
+    if (h && typeof h.getResponse === 'function') {
+      try { token = h.getResponse() || ''; } catch (e) {}
+      try { resp_key = h.getRespKey() || ''; } catch (e) {}
+    }
+    if (!token) {
+      // Explicitly-rendered enterprise widgets need a widget id for
+      // getResponse(); the response textarea always has the token.
+      const el = document.querySelector('[name="h-captcha-response"], #h-captcha-response');
+      if (el && el.value) token = el.value;
+    }
     return {token: token, resp_key: resp_key};
 }"""
 
@@ -167,9 +174,10 @@ NONECAP_EXT_DIR = Path(__file__).resolve().parent / "extensions" / "nonecap"
 # is process-wide: after a solve times out, the next browser launch uses the
 # next key. provision.json is only read by the extension at service-worker
 # startup, so a switch takes effect on the next launch, not mid-session.
-_NONECAP_KEY_LOCK = threading.Lock()
+_NONECAP_KEY_LOCK = threading.RLock()   # re-entered by _apply_nonecap_provision
 _NONECAP_KEY_INDEX = 0
 _NONECAP_EXHAUSTED = False
+_NONECAP_FREE_FAILURES = 0
 _NONECAP_ROTATE_SERIAL = 0
 
 
@@ -185,16 +193,19 @@ def _nonecap_keys() -> list[str]:
     return keys
 
 
-def _active_nonecap_key() -> str:
+def _active_nonecap_key_locked() -> str:
+    """Active key; caller already holds _NONECAP_KEY_LOCK."""
     keys = _nonecap_keys()
-    if not keys:
+    if not keys or _NONECAP_EXHAUSTED:
+        # Credits are gone: provisioning the dead key makes the extension
+        # refuse to solve at all. Run it on the per-IP free tier instead.
         return ""
+    return keys[min(_NONECAP_KEY_INDEX, len(keys) - 1)]
+
+
+def _active_nonecap_key() -> str:
     with _NONECAP_KEY_LOCK:
-        if _NONECAP_EXHAUSTED:
-            # Credits are gone: provisioning the dead key makes the extension
-            # refuse to solve at all. Run it on the per-IP free tier instead.
-            return ""
-        return keys[min(_NONECAP_KEY_INDEX, len(keys) - 1)]
+        return _active_nonecap_key_locked()
 
 
 def advance_nonecap_key(reason: str = "", expected_serial: int | None = None) -> bool:
@@ -211,6 +222,7 @@ def advance_nonecap_key(reason: str = "", expected_serial: int | None = None) ->
     started, this call does nothing.
     """
     global _NONECAP_KEY_INDEX, _NONECAP_EXHAUSTED, _NONECAP_ROTATE_SERIAL
+    global _NONECAP_FREE_FAILURES
     keys = _nonecap_keys()
     with _NONECAP_KEY_LOCK:
         if expected_serial is not None and expected_serial != _NONECAP_ROTATE_SERIAL:
@@ -221,8 +233,14 @@ def advance_nonecap_key(reason: str = "", expected_serial: int | None = None) ->
             message = "NoneCap: no API key configured; using the per-IP free tier"
             active = False
         elif _NONECAP_EXHAUSTED:
-            # Free tier failed too: go back to the first key (its balance may
-            # have been topped up, or the timeout was not a credit problem).
+            # Free tier failed too. Retry the free tier on a fresh IP a couple
+            # of times before going back to a key that may still be dead (a
+            # single dead key would otherwise flip-flop forever and waste
+            # half of every account's captcha wait).
+            _NONECAP_FREE_FAILURES += 1
+            if _NONECAP_FREE_FAILURES < 2:
+                return False
+            _NONECAP_FREE_FAILURES = 0
             _NONECAP_EXHAUSTED = False
             _NONECAP_KEY_INDEX = 0
             _NONECAP_ROTATE_SERIAL += 1
@@ -237,6 +255,7 @@ def advance_nonecap_key(reason: str = "", expected_serial: int | None = None) ->
             active = True
         else:
             _NONECAP_EXHAUSTED = True
+            _NONECAP_FREE_FAILURES = 0
             _NONECAP_ROTATE_SERIAL += 1
             message = ("NoneCap: API-key credits unavailable; using the per-IP "
                        "free tier (rotate IP, 100 free credits per IP)")
@@ -265,40 +284,44 @@ def _apply_nonecap_provision(ext_dir: Path) -> None:
     account credits. Set NONECAP_USER_KEY / NONECAP_API_KEY in the
     environment (Space secret) or NONECAP_USER_KEY in manual_register24.
     """
-    key = _active_nonecap_key()
     provision = Path(ext_dir) / "provision.json"
-    if not key:
-        # No key configured, or its credits are exhausted: the extension has
-        # to run on the free per-IP tier. A stale provision.json holding a
-        # dead key would make it fail instead, so remove it.
-        try:
-            provision.unlink(missing_ok=True)
-        except OSError as exc:
-            print(f"warning: could not remove {provision}: {exc}", file=sys.stderr)
-        return
-    if not key.startswith("nc_live_"):
-        print(f"warning: NONECAP_USER_KEY does not look like an nc_live_ key; skipping provision.json", file=sys.stderr)
-        return
-    payload = {"key": key,
-               "settings": {"autoSolve": True, "style": "fast", "showOverlay": True}}
-    try:
-        # Atomic replace with a UNIQUE temp name: batch threads (and parallel
-        # Space/CLI processes) launch browsers concurrently. A shared
-        # "provision.json.tmp" lost the race - one writer's os.replace removed
-        # the temp file another writer was about to rename (ENOENT).
-        tmp = provision.with_name(
-            f"{provision.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
-        try:
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
-            os.replace(tmp, provision)
-        finally:
+    # Hold the key lock across read + write/remove: otherwise a thread that
+    # read the old key could replace provision.json AFTER another thread
+    # switched to the free tier, resurrecting the dead key for the next launch.
+    with _NONECAP_KEY_LOCK:
+        key = _active_nonecap_key_locked()
+        if not key or not key.startswith("nc_live_"):
+            if key:
+                print("warning: NONECAP_USER_KEY does not look like an nc_live_ key; "
+                      "removing provision.json", file=sys.stderr)
+            # No key configured, or its credits are exhausted: the extension
+            # has to run on the free per-IP tier. A stale provision.json
+            # holding a dead key would make it fail instead, so remove it.
             try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-        print("NoneCap provision.json written (API-key credits)", flush=True)
-    except Exception as exc:  # noqa: BLE001 - provisioning is best-effort
-        print(f"warning: could not write NoneCap provision.json: {exc}", file=sys.stderr)
+                provision.unlink(missing_ok=True)
+            except OSError as exc:
+                print(f"warning: could not remove {provision}: {exc}", file=sys.stderr)
+            return
+        payload = {"key": key,
+                   "settings": {"autoSolve": True, "style": "fast", "showOverlay": True}}
+        try:
+            # Atomic replace with a UNIQUE temp name: batch threads (and
+            # parallel Space/CLI processes) launch browsers concurrently. A
+            # shared "provision.json.tmp" lost the race - one writer's
+            # os.replace removed the temp file another was about to rename.
+            tmp = provision.with_name(
+                f"{provision.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+            try:
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                os.replace(tmp, provision)
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            print("NoneCap provision.json written (API-key credits)", flush=True)
+        except Exception as exc:  # noqa: BLE001 - provisioning is best-effort
+            print(f"warning: could not write NoneCap provision.json: {exc}", file=sys.stderr)
 
 
 def _nonecap_args() -> list[str]:

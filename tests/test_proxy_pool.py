@@ -15,6 +15,7 @@ class ProxyPoolTest(unittest.TestCase):
     def setUp(self):
         self._saved = (capture_captcha._NONECAP_EXHAUSTED,
                        capture_captcha._NONECAP_ROTATE_SERIAL,
+                       capture_captcha._NONECAP_FREE_FAILURES,
                        capture_captcha._NONECAP_KEY_INDEX)
         capture_captcha._NONECAP_EXHAUSTED = False
         capture_captcha._NONECAP_ROTATE_SERIAL = 0
@@ -33,6 +34,7 @@ class ProxyPoolTest(unittest.TestCase):
         proxy_pool.generate_local_proxy = self._gen
         (capture_captcha._NONECAP_EXHAUSTED,
          capture_captcha._NONECAP_ROTATE_SERIAL,
+         capture_captcha._NONECAP_FREE_FAILURES,
          capture_captcha._NONECAP_KEY_INDEX) = self._saved
         for key, value in self._saved_env.items():
             if value is None:
@@ -193,10 +195,14 @@ class ProxyPoolTest(unittest.TestCase):
     def test_credential_cycles_key_free_key(self):
         capture_captcha._NONECAP_EXHAUSTED = False
         capture_captcha._NONECAP_ROTATE_SERIAL = 0
+        capture_captcha._NONECAP_FREE_FAILURES = 0
         capture_captcha.advance_nonecap_key("test")      # key -> free tier
         self.assertTrue(capture_captcha._NONECAP_EXHAUSTED)
         serial = capture_captcha._NONECAP_ROTATE_SERIAL
-        capture_captcha.advance_nonecap_key("test again")  # free -> key again
+        capture_captcha.advance_nonecap_key("free failed once")
+        self.assertTrue(capture_captcha._NONECAP_EXHAUSTED)   # one more free try
+        self.assertEqual(capture_captcha._NONECAP_ROTATE_SERIAL, serial)
+        capture_captcha.advance_nonecap_key("free failed twice")  # free -> key
         self.assertFalse(capture_captcha._NONECAP_EXHAUSTED)
         self.assertGreater(capture_captcha._NONECAP_ROTATE_SERIAL, serial)
 

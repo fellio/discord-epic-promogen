@@ -1023,6 +1023,11 @@ def run_manual(proxy: str, domain_choice: str, wait_s: int,
         browser_ok = state == "code-step"
         shot(b, "manual4_code_step.png" if browser_ok else "manual4_final.png")
         if not browser_ok:
+            if ext_args:
+                # Widget closed without a token / never appeared: same signal
+                # as a timeout - rotate the credential and the exit IP.
+                advance_nonecap_key("hCaptcha not solved", expected_serial=cred_serial)
+                proxy_pool.report_failure("hCaptcha not solved")
             p = probe(b)
             print(f"verification step never appeared; page head: {str(p.get('head'))[:160]}", flush=True)
         if browser_ok:
