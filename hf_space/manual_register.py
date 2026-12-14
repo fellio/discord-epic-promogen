@@ -317,6 +317,7 @@ def wait_for_solve(b, timeout: int, auto: bool = False,
     last_probe_at = start
     next_probe = 12.0
     proxy_reported = False
+    no_cred_probes = 0
     while time.monotonic() < deadline:
         p = probe(b)
         if p.get("hasSingle") or (p.get("sixCount") or 0) >= 4 or p.get("inbox"):
@@ -399,6 +400,18 @@ def wait_for_solve(b, timeout: int, auto: bool = False,
                 # next account must start on a different exit. Report once.
                 proxy_reported = True
                 proxy_pool.report_failure(adv["reason"])
+            if nc.get("ok") and not nc.get("registered") and nc.get("freeRemaining") is None:
+                # The extension has neither a key nor a free registration on
+                # this exit, so it cannot solve - two probes in a row is
+                # enough evidence, don't burn the whole captcha timeout.
+                no_cred_probes += 1
+                if no_cred_probes >= 2:
+                    print("[hcaptcha] NoneCap has no key and no free registration "
+                          "on this exit - aborting account", flush=True)
+                    proxy_pool.report_failure("NoneCap has no credential on this exit")
+                    return "nocredits"
+            else:
+                no_cred_probes = 0
         # First reset after 45s, later ones every 60s (some image/drag
         # challenges legitimately need longer; don't interrupt mid-solve).
         reset_gap = 45.0 if last_reset_at == start else 60.0

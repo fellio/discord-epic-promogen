@@ -122,7 +122,7 @@ python3 src/capture_captcha.py
 
 Worker をデプロイしなくても `urgen/` によるローカル生成は動きますが、共有のデータセンターIPでは URnetwork にアカウント作成をレート制限されることがあるため、Worker 経由の方が安定します。
 
-`PROXY_GEN_CMD` で任意の生成コマンドに差し替えられます（`http`/`https` を含むJSONを1行出力するもの）。また、プライマリ生成が `PROXY_FALLBACK_AFTER`（既定3）回連続で失敗すると `PROXY_GEN_FALLBACK_CMD` に自動で切り替わります。`manual_register24.py` はこれを `polandgen/create.py` に設定しているので、URnetwork がアカウント作成をブロックし続ける場合は proxypoland.com の生成に切り替わります（`polandgen/README.md` 参照）。
+`PROXY_GEN_CMD` で任意の生成コマンドに差し替えられます（`http`/`https` を含むJSONを1行出力するもの）。`PROXY_GEN_FALLBACK_CMD` はプライマリが `PROXY_FALLBACK_AFTER` 回連続で失敗したときに自動で使われます（`urgen` と書くと同梱のURnetwork生成）。`manual_register24.py` は `polandgen/create.py`（proxypoland.com のモバイルproxy）を優先し、失敗時に urgen へフォールバックするので、URnetwork の出口が死んでいてもワーカーが止まりません（`polandgen/README.md` 参照）。
 
 ## 設定（`.env` の主な項目）
 

@@ -204,17 +204,18 @@ def _parse_gen_output(stdout: str) -> str:
     return ""
 
 
-# Consecutive failures of the primary local generator (urgen). Once it is
-# blocked a few times, the fallback generator (polandgen) is preferred.
+# Consecutive failures of the primary local generator. Once it has failed a
+# few times, the fallback generator is tried first.
 _LOCAL_FAILURES = 0
 
 
 def _run_generator(command: str, outbound: list[str] | None,
                    timeout: float) -> str:
-    if command:
+    if command and command.lower() != "urgen":
         argv = shlex.split(command)
         cwd = None
     else:
+        # "" (default) or the literal "urgen": the bundled URnetwork acc gen.
         urgen = _urgen_dir()
         argv = [sys.executable, str(urgen / "create.py")]
         cwd = str(urgen)
@@ -242,9 +243,10 @@ def generate_local_proxy(outbound: list[str] | None = None,
 
     PROXY_GEN_CMD overrides the primary generator (default urgen/create.py,
     the URnetwork acc gen). PROXY_GEN_FALLBACK_CMD is used when the primary
-    failed PROXY_FALLBACK_AFTER times in a row (e.g. polandgen when URnetwork
-    keeps blocking). `outbound` proxies are handed to the primary generator
-    for its own HTTP calls (a shared datacenter IP is rate-limited).
+    failed PROXY_FALLBACK_AFTER times in a row (e.g. a polandgen command when
+    URnetwork keeps blocking; the literal "urgen" selects the bundled URnetwork
+    generator). `outbound` proxies are handed to the URnetwork generator for
+    its own HTTP calls (a shared datacenter IP is rate-limited).
     """
     global _LOCAL_FAILURES
     fallback = os.environ.get("PROXY_GEN_FALLBACK_CMD", "").strip()
@@ -260,8 +262,8 @@ def generate_local_proxy(outbound: list[str] | None = None,
         if kind == "fallback" and not command:
             continue
         try:
-            url = _run_generator(command, outbound if kind == "primary" else None,
-                                 timeout)
+            out_arg = outbound if (not command or command.lower() == "urgen") else None
+            url = _run_generator(command, out_arg, timeout)
         except Exception as exc:  # noqa: BLE001 - try the other generator
             errors.append(f"{kind}: {str(exc)[:220]}")
             if kind == "primary":

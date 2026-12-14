@@ -121,7 +121,7 @@ Mail is received through the HTTP API configured by `TEMPMAIL_BASE`. Any service
 
 Without it, `proxy_pool.py` still rotates proxies locally via `urgen/`, but URnetwork rate-limits account creation from shared datacenter IPs, so the Worker path is more reliable.
 
-`PROXY_GEN_CMD` lets you plug any other generator that prints one JSON line with `http`/`https`. `PROXY_GEN_FALLBACK_CMD` is used automatically after `PROXY_FALLBACK_AFTER` (default 3) consecutive primary failures - `manual_register24.py` sets it to `polandgen/create.py`, so when URnetwork keeps blocking account creation the proxypoland.com generator takes over (see `polandgen/README.md`).
+`PROXY_GEN_CMD` lets you plug any other generator that prints one JSON line with `http`/`https`, and `PROXY_GEN_FALLBACK_CMD` is tried automatically after `PROXY_FALLBACK_AFTER` consecutive primary failures (the literal `urgen` selects the bundled URnetwork generator). `manual_register24.py` prefers `polandgen/create.py` (proxypoland.com mobile proxies) and falls back to `urgen`, so dead or rate-limited URnetwork exits no longer stall the worker (see `polandgen/README.md`).
 
 ## Configuration (main `.env` keys)
 
