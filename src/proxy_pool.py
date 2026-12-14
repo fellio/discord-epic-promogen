@@ -69,6 +69,7 @@ def _short(proxy: str) -> str:
 # promo-proxy-api Worker (Cloudflare) - account registry + proxy issuing
 # ---------------------------------------------------------------------------
 _WORKER_BLOCKED_UNTIL = 0.0
+_WORKER_REJECTS = 0
 
 
 def _worker_cfg() -> tuple[str, str]:
@@ -316,11 +317,22 @@ class ProxyPool:
     # -- proxy generation -------------------------------------------------
     def _accept_worker_proxy(self, proxy: str) -> str:
         """Return `proxy` when it works and its exit IP has not been used yet."""
-        ip = proxy_exit_ip(proxy, timeout=12)
+        global _WORKER_BLOCKED_UNTIL, _WORKER_REJECTS
+        ip = proxy_exit_ip(proxy, timeout=20)
         with self._lock:   # _save() iterates these from other threads
             fresh_ip = bool(ip) and ip not in self.used_ips
             if fresh_ip:
                 self.used_ips = ([ip] + [x for x in self.used_ips if x != ip])[:50]
+                _WORKER_REJECTS = 0
+            else:
+                _WORKER_REJECTS += 1
+                if _WORKER_REJECTS >= 2:
+                    # The Worker keeps issuing proxies that cannot tunnel
+                    # (CONNECT 503/504 from the URnetwork edge): stop creating
+                    # accounts for a while instead of churning.
+                    _WORKER_BLOCKED_UNTIL = time.monotonic() + 600
+                    print("urgen worker: issued proxies are unusable; "
+                          "skipping it for 10 min", flush=True)
         if fresh_ip:
             print(f"proxy renewed via ur.io worker: {_short(proxy)} (exit {ip})",
                   flush=True)
