@@ -121,7 +121,7 @@ Mail is received through the HTTP API configured by `TEMPMAIL_BASE`. Any service
 
 Without it, `proxy_pool.py` still rotates proxies locally via `urgen/`, but URnetwork rate-limits account creation from shared datacenter IPs, so the Worker path is more reliable.
 
-`PROXY_GEN_CMD` lets you plug any other generator that prints one JSON line with `http`/`https`, and `PROXY_GEN_FALLBACK_CMD` is tried automatically after `PROXY_FALLBACK_AFTER` consecutive primary failures (the literal `urgen` selects the bundled URnetwork generator). `manual_register24.py` prefers `polandgen/create.py` (proxypoland.com mobile proxies) and falls back to `urgen`, so dead or rate-limited URnetwork exits no longer stall the worker (see `polandgen/README.md`).
+`PROXY_GEN_CMD` lets you plug any other generator that prints one JSON line with `http`/`https`, and `PROXY_GEN_FALLBACK_CMD` is tried automatically after `PROXY_FALLBACK_AFTER` consecutive primary failures (the literal `urgen` selects the bundled URnetwork generator). `manual_register24.py` prefers `polandgen/create.py` (proxypoland.com mobile proxies) and falls back to `urgen`, so dead or rate-limited URnetwork exits no longer stall the worker (see `polandgen/README.md`). `PROXY_SOURCE` (`polandgen` / `urgen` / `ask`) picks the generator once at startup, and `PROXY_ROTATE_EVERY` (default 3 = one cycle with 3 workers) rotates the mobile proxy's exit IP through its rotation URL - every fresh IP brings NoneCap's free 100 credits back, and the service allows one rotation per minute.
 
 ## Configuration (main `.env` keys)
 

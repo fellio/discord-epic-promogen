@@ -80,6 +80,10 @@ def signup(b, email: str, password: str, name: str,
     b.fill("#name", name)
     b.fill("#email", email)
     b.fill("#password", password)
+    try:
+        b.fill("#confirmPassword", password)
+    except Exception:  # noqa: BLE001 - older layout without the confirmation field
+        pass
     print("register form filled; waiting for Turnstile...", flush=True)
     if not wait_turnstile(b, turnstile_timeout):
         print("warning: no Turnstile token appeared; submitting anyway", flush=True)
@@ -89,8 +93,14 @@ def signup(b, email: str, password: str, name: str,
         try:
             if b.evaluate(CODE_INPUT_JS):
                 return True
+            error = b.evaluate(
+                "() => { const el = document.querySelector('#auth-error');"
+                " return el ? el.innerText : ''; }") or ""
         except Exception:  # noqa: BLE001
-            pass
+            error = ""
+        if error:
+            print(f"register error: {str(error)[:200]}", flush=True)
+            return False
         b.wait(1.5)
     return False
 
@@ -119,7 +129,21 @@ def activate_trial(b, timeout: float | None = None) -> bool:
     b.goto(config.DASHBOARD_URL, wait_until="domcontentloaded", timeout=timeout)
     b.wait_for("#dashboard-trial", timeout=timeout)
     if not wait_turnstile(b, turnstile_timeout):
-        print("warning: no Turnstile token for the trial; clicking anyway", flush=True)
+        print("warning: no Turnstile token for the trial", flush=True)
+    # The button stays disabled until React has the token.
+    deadline = time.monotonic() + turnstile_timeout
+    while time.monotonic() < deadline:
+        try:
+            enabled = b.evaluate(
+                "() => { const btn = document.querySelector('#dashboard-trial button');"
+                " return !!btn && !btn.disabled; }") or False
+        except Exception:  # noqa: BLE001
+            enabled = False
+        if enabled:
+            break
+        b.wait(2.0)
+    else:
+        print("warning: the trial button never became enabled", flush=True)
     b.click("#dashboard-trial button", timeout=20)
     deadline = time.monotonic() + timeout * 2
     while time.monotonic() < deadline:

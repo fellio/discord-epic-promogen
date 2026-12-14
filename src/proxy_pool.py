@@ -188,7 +188,7 @@ def proxy_exit_ip(proxy: str, timeout: float = 12.0) -> str:
 # ---------------------------------------------------------------------------
 # Local generation (urgen/create.py subprocess)
 # ---------------------------------------------------------------------------
-def _parse_gen_output(stdout: str) -> str:
+def _parse_gen_output(stdout: str) -> dict:
     """Last JSON line with a proxy URL (urgen/polandgen/any generator)."""
     for line in reversed((stdout or "").splitlines()):
         line = line.strip()
@@ -198,15 +198,16 @@ def _parse_gen_output(stdout: str) -> str:
             data = json.loads(line)
         except ValueError:
             continue
-        url = data.get("https") or data.get("http") or ""
-        if url:
-            return url
-    return ""
+        if isinstance(data, dict) and (data.get("https") or data.get("http")):
+            return data
+    return {}
 
 
 # Consecutive failures of the primary local generator. Once it has failed a
 # few times, the fallback generator is tried first.
 _LOCAL_FAILURES = 0
+# Metadata of the last generated proxy (rotation URL), read by the pool.
+LAST_GEN_META: dict = {}
 
 
 def _run_generator(command: str, outbound: list[str] | None,
@@ -231,9 +232,12 @@ def _run_generator(command: str, outbound: list[str] | None,
     if proc.returncode != 0:
         raise RuntimeError(f"proxy generator failed ({proc.returncode}): "
                            f"{(proc.stderr or proc.stdout).strip()[-300:]}")
-    url = _parse_gen_output(proc.stdout)
+    data = _parse_gen_output(proc.stdout)
+    url = data.get("https") or data.get("http") or ""
     if not url:
         raise RuntimeError(f"proxy generator produced no proxy URL: {proc.stdout[-300:]}")
+    LAST_GEN_META.clear()
+    LAST_GEN_META.update(data)
     return url
 
 
@@ -278,6 +282,25 @@ def generate_local_proxy(outbound: list[str] | None = None,
     raise RuntimeError("; ".join(errors)[-500:] or "no proxy generator configured")
 
 
+def _rotate_via_url(url: str, timeout: int = 30) -> bool:
+    """Call a proxy's rotation URL (GET, falling back to POST)."""
+    try:
+        import requests
+    except ImportError:  # pragma: no cover
+        return False
+    for method in ("GET", "POST"):
+        try:
+            r = requests.request(method, url, timeout=timeout,
+                                 headers={"user-agent": "Mozilla/5.0"})
+        except Exception as exc:  # noqa: BLE001 - network error
+            raise RuntimeError(f"rotation request failed: {type(exc).__name__}: {exc}") from exc
+        if r.status_code < 400:
+            return True
+        if r.status_code not in (404, 405):
+            return False
+    return False
+
+
 class ProxyPool:
     """Per-account proxy source; rotates IP on credit exhaustion or failures.
 
@@ -303,6 +326,10 @@ class ProxyPool:
         self.leases: list[dict] = [
             {"url": str(p.get("url")), "uses": int(p.get("uses") or 0)}
             for p in (state.get("proxies") or []) if p.get("url")]
+        self.rotate_urls = {str(k): str(v) for k, v in
+                            (state.get("rotate_urls") or {}).items() if v}
+        self.rotated_at = {str(k): float(v) for k, v in
+                           (state.get("rotated_at") or {}).items()}
         self.used_ips = [str(x) for x in (state.get("used_ips") or []) if x]
         self.account_uses = {str(k): int(v) for k, v in
                              (state.get("account_uses") or {}).items()}
@@ -331,6 +358,8 @@ class ProxyPool:
                 tmp.write_text(json.dumps({
                     "key_proxy": self.key_proxy,
                     "proxies": self.leases,
+                    "rotate_urls": self.rotate_urls,
+                    "rotated_at": self.rotated_at,
                     "known": self.known,
                     "used_ips": self.used_ips[:50],
                     "account_uses": self.account_uses,
@@ -479,6 +508,9 @@ class ProxyPool:
         # urgen reports the proxy the API issued, not that it tunnels. Verify
         # the exit before the browser gets it: a dead exit otherwise burns 3
         # x 60s of page-load retries plus the HTTP bootstrap per account.
+        if fresh and LAST_GEN_META.get("rotation_url"):
+            with self._lock:
+                self.rotate_urls[fresh] = str(LAST_GEN_META["rotation_url"])
         return self._accept_local_proxy(fresh) if fresh else ""
 
     def _new_proxy(self, reason: str) -> str:
@@ -513,6 +545,42 @@ class ProxyPool:
         self._local.lease = lease["url"]
         self._save()
         return lease["url"]
+
+    def rotate_current_ip(self, reason: str = "") -> bool:
+        """Rotate the exit IP of this worker's rotating proxy (if it has one).
+
+        Used instead of creating a new account when NoneCap's per-IP free
+        quota is used up: the proxy service allows one rotation per minute.
+        """
+        with self._lock:
+            url = getattr(self._local, "lease", "") or self.key_proxy
+            rotate_url = self.rotate_urls.get(url, "")
+            cooldown = float(os.environ.get("PROXY_ROTATE_COOLDOWN", "60") or 60)
+            if not rotate_url or time.monotonic() - self.rotated_at.get(url, 0.0) < cooldown:
+                return False
+            self.rotated_at[url] = time.monotonic()
+        old_ip = proxy_exit_ip(url, timeout=12)
+        try:
+            if not _rotate_via_url(rotate_url):
+                print(f"proxy rotation URL rejected for {_short(url)}", flush=True)
+                return False
+        except Exception as exc:  # noqa: BLE001 - keep the proxy
+            print(f"proxy rotation failed: {str(exc)[:160]}", flush=True)
+            return False
+        for _ in range(6):
+            time.sleep(5)
+            new_ip = proxy_exit_ip(url, timeout=12)
+            if new_ip and new_ip != old_ip:
+                print(f"proxy exit IP rotated: {old_ip or '?'} -> {new_ip}"
+                      f"{(' (' + reason + ')') if reason else ''}", flush=True)
+                with self._lock:
+                    for lease in self.leases:
+                        if lease["url"] == url:
+                            lease["uses"] = 0
+                    self._save()
+                return True
+        print("proxy IP did not change after rotation", flush=True)
+        return False
 
     # -- per-account lease ------------------------------------------------
     def current(self) -> str:
@@ -591,6 +659,16 @@ def report_network_failure(exc: BaseException, where: str = "") -> bool:
         return False
     _ACTIVE_POOL.request_rotation(f"{where}: {str(exc)[:100]}" if where else str(exc)[:100])
     return True
+
+
+def rotate_ip_or_fail(reason: str = "") -> bool:
+    """Rotate the current proxy's IP; retire it when that is not possible."""
+    if _ACTIVE_POOL is None:
+        return False
+    if _ACTIVE_POOL.rotate_current_ip(reason):
+        return True
+    _ACTIVE_POOL.request_rotation(reason)
+    return False
 
 
 def fresh_proxy(reason: str = "") -> str:

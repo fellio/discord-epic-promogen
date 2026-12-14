@@ -393,13 +393,13 @@ def wait_for_solve(b, timeout: int, auto: bool = False,
                 if adv["advance_key"]:
                     advance_nonecap_key(adv["reason"], expected_serial=cred_serial)
                 if adv["rotate_proxy"]:
-                    proxy_pool.report_failure(adv["reason"])
+                    proxy_pool.rotate_ip_or_fail(adv["reason"])
                 return "nocredits"
             if adv["rotate_proxy"] and not proxy_reported:
                 # Near-quota, not fatal: the account may still solve, but the
                 # next account must start on a different exit. Report once.
                 proxy_reported = True
-                proxy_pool.report_failure(adv["reason"])
+                proxy_pool.rotate_ip_or_fail(adv["reason"])
             if nc.get("ok") and not nc.get("registered") and nc.get("freeRemaining") is None:
                 # The extension has neither a key nor a free registration on
                 # this exit, so it cannot solve - two probes in a row is
@@ -408,7 +408,7 @@ def wait_for_solve(b, timeout: int, auto: bool = False,
                 if no_cred_probes >= 2:
                     print("[hcaptcha] NoneCap has no key and no free registration "
                           "on this exit - aborting account", flush=True)
-                    proxy_pool.report_failure("NoneCap has no credential on this exit")
+                    proxy_pool.rotate_ip_or_fail("NoneCap has no credential on this exit")
                     return "nocredits"
             else:
                 no_cred_probes = 0

@@ -38,6 +38,7 @@ PROXY_LIST: list[str] = []
 PROXY_MAX_USES = 9
 # Local proxy generators: polandgen (proxypoland.com mobile proxies) first;
 # after this many consecutive failures fall back to urgen (URnetwork).
+PROXY_SOURCE = "polandgen"   # "polandgen" | "urgen" | "ask" (ask only on a TTY)
 PROXY_FALLBACK_AFTER = 2
 POLANDGEN_CMD = f"{sys.executable} polandgen/create.py"
 URGEN_FALLBACK_CMD = "urgen"
@@ -72,6 +73,10 @@ WEBHOOK_POLL = 20
 PROMO_WEBHOOK_URL = "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN"
 
 RESTART_DELAY = 5.0          # seconds between accounts per worker (promo-mail wait runs in the background)
+# Rotate the proxypoland exit IP after this many accounts (a "cycle": one per
+# parallel worker). The proxy service allows one rotation per minute, and each
+# fresh IP brings a fresh NoneCap free quota (100 credits = ~9 solves).
+PROXY_ROTATE_EVERY = 3
 
 
 def _export_env() -> None:
@@ -81,11 +86,6 @@ def _export_env() -> None:
     os.environ["WEBHOOK_POLL"] = str(WEBHOOK_POLL)
     os.environ["EPIC_COUNTRY"] = COUNTRY
     os.environ.pop("EPIC_PROXY", None)   # PROXY is passed explicitly
-    os.environ.setdefault("PROXY_FALLBACK_AFTER", str(PROXY_FALLBACK_AFTER))
-    if POLANDGEN_CMD:
-        os.environ.setdefault("PROXY_GEN_CMD", POLANDGEN_CMD)
-    if URGEN_FALLBACK_CMD:
-        os.environ.setdefault("PROXY_GEN_FALLBACK_CMD", URGEN_FALLBACK_CMD)
     if MAIL_BASE:
         os.environ.setdefault("TEMPMAIL_BASE", MAIL_BASE)
     if NONECAP_USER_KEY:
@@ -104,8 +104,22 @@ def main() -> int:
     import manual_register as mr
     import proxy_pool
 
+    source = PROXY_SOURCE
+    if source == "ask" and sys.stdin.isatty():
+        source = (input("proxy source [polandgen/urgen] (polandgen): ").strip().lower()
+                  or "polandgen")
+    if source == "urgen":
+        os.environ.pop("PROXY_GEN_CMD", None)
+        os.environ.pop("PROXY_GEN_FALLBACK_CMD", None)
+        pool_target = PARALLEL
+    else:
+        os.environ["PROXY_GEN_CMD"] = POLANDGEN_CMD
+        os.environ["PROXY_GEN_FALLBACK_CMD"] = URGEN_FALLBACK_CMD
+        os.environ["PROXY_FALLBACK_AFTER"] = str(PROXY_FALLBACK_AFTER)
+        pool_target = 1   # one rotating mobile proxy shared by all workers
+    print(f"proxy source: {source}", flush=True)
     pool = proxy_pool.ProxyPool(PROXY, max_uses=PROXY_MAX_USES,
-                                target_count=PARALLEL)
+                                target_count=pool_target)
     proxy_pool.set_active_pool(pool)
 
     counter = 0
@@ -162,6 +176,8 @@ def main() -> int:
                     print(f"account #{created} failed: {type(exc).__name__}: {exc}",
                           file=sys.stderr, flush=True)
                 print(f"=== account #{created} done (rc={rc}) ===", flush=True)
+                if PROXY_ROTATE_EVERY and created % PROXY_ROTATE_EVERY == 0:
+                    pool.rotate_current_ip(f"cycle of {PROXY_ROTATE_EVERY} accounts done")
                 failures = 0 if rc == 0 else failures + 1
             except Exception as exc:  # noqa: BLE001 - a worker must never die
                 failures += 1

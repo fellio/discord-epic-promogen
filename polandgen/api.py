@@ -130,6 +130,26 @@ class PolandAPI:
         return data.get("keys") or data.get("data") or []
 
 
+def rotate_via_url(url: str, timeout: int = 30) -> bool:
+    """Call a proxy's rotation URL (GET, falling back to POST).
+
+    Both the dashboard link (/api/rotate/<id>.<token>) and the modem reset
+    URL (/apix/reset_ip_secure?hash=...) are plain HTTP endpoints.
+    """
+    requests = _requests()
+    for method in ("GET", "POST"):
+        try:
+            r = requests.request(method, url, timeout=timeout,
+                                 headers={"user-agent": "Mozilla/5.0"})
+        except Exception as exc:  # noqa: BLE001 - network error
+            raise PolandError(f"rotation request failed: {type(exc).__name__}: {exc}")
+        if r.status_code < 400:
+            return True
+        if r.status_code not in (404, 405):
+            return False
+    return False
+
+
 def proxy_line(entry: dict, account: str = "") -> dict:
     """Normalize a /api/proxies entry into the generator's JSON line."""
     host = entry.get("host") or ""

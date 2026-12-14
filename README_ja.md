@@ -122,7 +122,7 @@ python3 src/capture_captcha.py
 
 Worker をデプロイしなくても `urgen/` によるローカル生成は動きますが、共有のデータセンターIPでは URnetwork にアカウント作成をレート制限されることがあるため、Worker 経由の方が安定します。
 
-`PROXY_GEN_CMD` で任意の生成コマンドに差し替えられます（`http`/`https` を含むJSONを1行出力するもの）。`PROXY_GEN_FALLBACK_CMD` はプライマリが `PROXY_FALLBACK_AFTER` 回連続で失敗したときに自動で使われます（`urgen` と書くと同梱のURnetwork生成）。`manual_register24.py` は `polandgen/create.py`（proxypoland.com のモバイルproxy）を優先し、失敗時に urgen へフォールバックするので、URnetwork の出口が死んでいてもワーカーが止まりません（`polandgen/README.md` 参照）。
+`PROXY_GEN_CMD` で任意の生成コマンドに差し替えられます（`http`/`https` を含むJSONを1行出力するもの）。`PROXY_GEN_FALLBACK_CMD` はプライマリが `PROXY_FALLBACK_AFTER` 回連続で失敗したときに自動で使われます（`urgen` と書くと同梱のURnetwork生成）。`manual_register24.py` は `polandgen/create.py`（proxypoland.com のモバイルproxy）を優先し、失敗時に urgen へフォールバックするので、URnetwork の出口が死んでいてもワーカーが止まりません（`polandgen/README.md` 参照）。`PROXY_SOURCE`（`polandgen` / `urgen` / `ask`）で起動時に生成元を1回選べ、`PROXY_ROTATE_EVERY`（既定3 = 3並列で1サイクル）ごとにモバイルproxyの出口IPを rotation URL で切り替えます。新しいIPごとに NoneCap の無料100 credits が復活し、ローテーションは1分に1回まで可能です。
 
 ## 設定（`.env` の主な項目）
 

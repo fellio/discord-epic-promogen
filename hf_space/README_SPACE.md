@@ -92,6 +92,8 @@ dataset when it stops. Promo links are also delivered via webhook.
 | `NONECAP_FALLBACK_KEYS` | `[]` | Keys tried in order when the primary key runs out of credits |
 | `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | `""` | ur.io Worker used to create proxies from Cloudflare's addresses |
 | `PROXY_GEN_CMD` / `PROXY_GEN_FALLBACK_CMD` | `polandgen/create.py` / `urgen` | generator order (`PROXY_FALLBACK_AFTER=2`) |
+| `PROXY_SOURCE` | `polandgen` | `polandgen` / `urgen` / `ask` (startup choice) |
+| `PROXY_ROTATE_EVERY` | `3` | accounts per exit IP before rotating the mobile proxy
 
 - While API-key credits remain, the configured proxy is used.
 - When the keys are exhausted, the free tier takes over and a new IP is obtained every

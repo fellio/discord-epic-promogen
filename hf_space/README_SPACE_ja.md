@@ -89,6 +89,8 @@ private dataset にバックアップします。promoリンクは webhook で�
 | `NONECAP_FALLBACK_KEYS` | `[]` | プライマリキーのクレジット切れ時に順に使うキー |
 | `URGEN_WORKER_URL` / `URGEN_WORKER_SECRET` | `""` | ur.io Worker（Cloudflare経由でproxy生成） |
 | `PROXY_GEN_CMD` / `PROXY_GEN_FALLBACK_CMD` | `polandgen/create.py` / `urgen` | 生成元の優先順（`PROXY_FALLBACK_AFTER=2`） |
+| `PROXY_SOURCE` | `polandgen` | `polandgen` / `urgen` / `ask`（起動時の選択） |
+| `PROXY_ROTATE_EVERY` | `3` | 出口IPを切り替えるまでのアカウント数 |
 
 - APIキーのクレジットがある間は指定proxyを使い続けます。
 - キーが尽きたら無料枠モードになり、`PROXY_MAX_USES` ごとに新IPを取得します
