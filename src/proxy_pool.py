@@ -68,6 +68,9 @@ def _short(proxy: str) -> str:
 # ---------------------------------------------------------------------------
 # promo-proxy-api Worker (Cloudflare) - account registry + proxy issuing
 # ---------------------------------------------------------------------------
+_WORKER_BLOCKED_UNTIL = 0.0
+
+
 def _worker_cfg() -> tuple[str, str]:
     return (os.environ.get("URGEN_WORKER_URL", "").strip(),
             os.environ.get("URGEN_WORKER_SECRET", "").strip())
@@ -75,20 +78,33 @@ def _worker_cfg() -> tuple[str, str]:
 
 def worker_configured() -> bool:
     url, secret = _worker_cfg()
-    return bool(url and secret)
+    return bool(url and secret) and time.monotonic() >= _WORKER_BLOCKED_UNTIL
 
 
 def _worker_post(path: str, payload: dict | None = None,
                  timeout: float = 60.0) -> dict:
+    global _WORKER_BLOCKED_UNTIL
     url, secret = _worker_cfg()
     req = urllib.request.Request(
         url.rstrip("/") + path,
         data=json.dumps(payload or {}).encode(),
         method="POST",
         headers={"Authorization": f"Bearer {secret}",
-                 "content-type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
+                 "content-type": "application/json",
+                 "accept": "application/json",
+                 # workers.dev sits behind Cloudflare: a browser-like UA avoids
+                 # bot filtering of plain python-urllib requests.
+                 "user-agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                                "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            _WORKER_BLOCKED_UNTIL = time.monotonic() + 600
+            print(f"urgen worker blocked (HTTP {exc.code}); skipping it for 10 min",
+                  flush=True)
+        raise
     return json.loads(raw) if raw else {}
 
 
