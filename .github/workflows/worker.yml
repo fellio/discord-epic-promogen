@@ -1,0 +1,67 @@
+name: Account worker
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promo-nitro-worker
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: python3 -m pip install -r requirements.txt
+      - name: Install Xvfb and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb fonts-liberation
+      - name: Install Chrome for Testing
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@v2
+        with:
+          chrome-version: stable
+          install-dependencies: true
+      - name: Run account worker
+        env:
+          EPIC_PROXY: ${{ secrets.EPIC_PROXY }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          PROMO_WEBHOOK_URL: ${{ secrets.PROMO_WEBHOOK_URL }}
+          NONECAP_USER_KEY: ${{ secrets.NONECAP_USER_KEY }}
+          TEMPMAIL_BASE: ${{ vars.TEMPMAIL_BASE }}
+          URGEN_WORKER_URL: ${{ vars.URGEN_WORKER_URL }}
+          URGEN_WORKER_SECRET: ${{ secrets.URGEN_WORKER_SECRET }}
+          EPIC_COUNTRY: ${{ vars.EPIC_COUNTRY }}
+          PARALLEL: ${{ vars.PARALLEL }}
+          PROXY_SOURCE: ${{ vars.PROXY_SOURCE }}
+          EPIC_NONECAP_BROWSER: ${{ steps.setup-chrome.outputs.chrome-path }}
+        run: |
+          set +e
+          xvfb-run -a --server-args="-screen 0 1280x900x24" timeout 18000 python3 scripts/actions_worker.py
+          rc=$?
+          if [ "$rc" -eq 124 ]; then
+            echo "worker reached the 5-hour cap (expected)"
+            exit 0
+          fi
+          exit "$rc"
+      - name: Upload data and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-output-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            data/
+            logs/
+          if-no-files-found: ignore
+          retention-days: 3

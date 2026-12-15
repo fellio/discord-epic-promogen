@@ -96,6 +96,20 @@ python3 src/capture_captcha.py
 
 `hf_space/` に Gradio + ZeroGPU 用の一式があります。手順は `hf_space/README_SPACE.md` を参照してください。Space の Secrets に `PROMO_WEBHOOK_URL` を入れると起動時に自動で反映されます。
 
+## GitHub Actions
+
+GitHub Actions でも実行できます。
+
+- `.github/workflows/ci.yml` — push/PR 時にテストを実行（Python 3.12、`python3 -m pytest -q`）。
+- `.github/workflows/worker.yml` — 手動（`workflow_dispatch`）または6時間ごと（`schedule`）に
+  Xvfb + Chrome for Testing で `scripts/actions_worker.py` を最大5時間実行し、`data/` と `logs/` を
+  保持3日の artifact としてアップロードします。concurrency グループにより実行は重複しません。
+
+**Settings → Secrets and variables → Actions** で Secrets `EPIC_PROXY`、`WEBHOOK_URL`、
+`PROMO_WEBHOOK_URL`、`NONECAP_USER_KEY`、`URGEN_WORKER_SECRET` と Variables `TEMPMAIL_BASE`、
+`URGEN_WORKER_URL`、`EPIC_COUNTRY`、`PARALLEL`、`PROXY_SOURCE` を設定してください。
+詳細は [`docs/github-actions_ja.md`](docs/github-actions_ja.md) を参照してください。
+
 ## メールAPIの互換性
 
 メール受信は `TEMPMAIL_BASE` で指定した HTTP API を使います。次の3エンドポイントを実装していれば、どのサービスでも（自作でも）動きます。
@@ -174,6 +188,9 @@ browser/                    ブラウザ自動化ライブラリ（同梱）
 extensions/nonecap/         hCaptcha自動解決拡張
 tools/cfsolve/              Cloudflare solver
 scripts/setup_nonecap_ext.py  NoneCap拡張の再取得
+scripts/actions_worker.py   GitHub Actions 用ランナー
+.github/workflows/          CI と worker の GitHub Actions
+docs/github-actions.md      GitHub Actions の設定（英語/日本語）
 tests/                      単体テスト
 proxy_worker/               proxy生成用 Cloudflare Worker（任意）
 hf_space/                   Hugging Face Spaces 用一式

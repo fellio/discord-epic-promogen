@@ -95,6 +95,20 @@ python3 src/capture_captcha.py
 
 `hf_space/` contains a Gradio + ZeroGPU bundle. See `hf_space/README_SPACE.md`. Setting `PROMO_WEBHOOK_URL` as a Space secret is applied automatically at startup.
 
+## GitHub Actions
+
+The project can also run on GitHub Actions:
+
+- `.github/workflows/ci.yml` — runs the test suite on push/PR (Python 3.12, `python3 -m pytest -q`).
+- `.github/workflows/worker.yml` — manually (`workflow_dispatch`) or every 6 hours (`schedule`)
+  runs `scripts/actions_worker.py` under Xvfb with Chrome for Testing for up to 5 hours and
+  uploads `data/` and `logs/` as a 3-day artifact. The concurrency group prevents overlapping runs.
+
+Configure secrets `EPIC_PROXY`, `WEBHOOK_URL`, `PROMO_WEBHOOK_URL`, `NONECAP_USER_KEY`,
+`URGEN_WORKER_SECRET` and variables `TEMPMAIL_BASE`, `URGEN_WORKER_URL`, `EPIC_COUNTRY`,
+`PARALLEL`, `PROXY_SOURCE` under **Settings → Secrets and variables → Actions**.
+See [`docs/github-actions.md`](docs/github-actions.md) for details.
+
 ## Mail API compatibility
 
 Mail is received through the HTTP API configured by `TEMPMAIL_BASE`. Any service (including your own) implementing these three endpoints works:
