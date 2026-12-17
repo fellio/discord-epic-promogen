@@ -678,8 +678,10 @@ def _deliver_promo_async(mail: gen.TempMail, mailbox: dict, seen_ids: set,
     try:
         if cfg.webhook_url:
             gen.post_webhook(cfg.webhook_url, gen.build_webhook_payload(msg, record))
-        gen.log(f"promo email forwarded to webhook (background): "
-                f"subject={msg.get('subject')!r}")
+            gen.log(f"promo email forwarded to webhook (background): "
+                    f"subject={msg.get('subject')!r}")
+        else:
+            gen.log(f"promo email recorded (background): subject={msg.get('subject')!r}")
     except Exception as exc:  # noqa: BLE001 - claimed; don't lose the promo link
         gen.log(f"warning: promo webhook failed in background ({str(exc)[:160]})")
     if promo:
@@ -819,39 +821,41 @@ def http_continue(cfg: gen.Config, identity: dict, mail: gen.TempMail,
                 proxy_pool.report_network_failure(http_exc, "HTTP store claim")
                 raise
         record["status"] = "claimed"
-        if cfg.webhook_url:
-            if promo_wait_async:
-                # The promo mail arrives 5-10 min after purchase; waiting for
-                # it here would stall the batch. Deliver it in the background
-                # so the next account starts immediately.
-                threading.Thread(target=_deliver_promo_async,
-                                 args=(mail, mailbox, seen_ids, cfg, dict(record),
-                                       promo_webhook_url),
-                                 daemon=True).start()
-                gen.log("promo email wait moved to the background; "
-                        "starting the next account")
-            else:
-                gen.log(f"HTTP: waiting for promo code email (up to {cfg.webhook_timeout}s) -> webhook")
-                try:
-                    msg = mail.wait_for_message(mailbox["address"], mailbox["token"],
-                                                exclude_ids=seen_ids, timeout=cfg.webhook_timeout,
-                                                interval=cfg.webhook_poll)
-                except Exception as exc:  # noqa: BLE001 - account is already claimed
-                    gen.log(f"warning: promo wait failed ({str(exc)[:160]}); "
-                            "account stays claimed, promo link not recorded")
-                    msg = None
-                if msg:
-                    record["promo_email"] = {"subject": msg.get("subject"),
-                                             "code": gen.extract_promo_code(msg),
-                                             "from": msg.get("from")}
+        if promo_wait_async:
+            # The promo mail arrives 5-10 min after purchase; waiting for
+            # it here would stall the batch. Deliver it in the background
+            # so the next account starts immediately.
+            threading.Thread(target=_deliver_promo_async,
+                             args=(mail, mailbox, seen_ids, cfg, dict(record),
+                                   promo_webhook_url),
+                             daemon=True).start()
+            gen.log("promo email wait moved to the background; "
+                    "starting the next account")
+        else:
+            gen.log(f"HTTP: waiting for promo code email (up to {cfg.webhook_timeout}s)")
+            try:
+                msg = mail.wait_for_message(mailbox["address"], mailbox["token"],
+                                            exclude_ids=seen_ids, timeout=cfg.webhook_timeout,
+                                            interval=cfg.webhook_poll)
+            except Exception as exc:  # noqa: BLE001 - account is already claimed
+                gen.log(f"warning: promo wait failed ({str(exc)[:160]}); "
+                        "account stays claimed, promo link not recorded")
+                msg = None
+            if msg:
+                record["promo_email"] = {"subject": msg.get("subject"),
+                                         "code": gen.extract_promo_code(msg),
+                                         "from": msg.get("from")}
+                if cfg.webhook_url:
                     try:
                         gen.post_webhook(cfg.webhook_url, gen.build_webhook_payload(msg, record))
                         gen.log(f"promo email forwarded to webhook: subject={msg.get('subject')!r}")
                     except Exception as exc:  # noqa: BLE001 - account is claimed; don't fail it for the webhook
                         gen.log(f"warning: promo webhook failed ({str(exc)[:160]}); promo link kept in record")
                 else:
-                    record["promo_email"] = None
-                    gen.log("warning: no promo email within webhook_timeout")
+                    gen.log(f"promo email recorded: subject={msg.get('subject')!r}")
+            else:
+                record["promo_email"] = None
+                gen.log("warning: no promo email within webhook_timeout")
         return record, True
     except Exception as exc:  # noqa: BLE001
         record["error"] = str(exc)[:400]
